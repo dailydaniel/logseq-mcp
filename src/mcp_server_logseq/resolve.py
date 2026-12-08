@@ -71,7 +71,7 @@ async def _resolve_one(
         return None
     rn = normalize_block(raw)
 
-    if blacklist and blacklist.active and blacklist._block_references_excluded(rn):
+    if blacklist and blacklist.active and blacklist.is_block_excluded(rn):
         return {
             "uuid": uuid,
             "status": None,

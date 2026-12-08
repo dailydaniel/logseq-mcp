@@ -224,7 +224,13 @@ and listening.
 ## Tools
 
 All read output is normalized to a flat JSON shape and passed through the
-blacklist. Reads resolve `((block refs))` non-lossily (the resolved block's
+blacklist. A block is hidden if it references a blacklisted page or sits anywhere
+under a block that does (Logseq's `:block/path-refs`), however it is fetched: a
+page, `read_block`, a search hit, a query row or a `((ref))`. A `datascript_query`
+that returns bare values instead of pulled blocks has every string that carries
+text from a hidden block replaced with `<excluded value>`. This stops direct reads,
+not a caller probing the text one predicate at a time, so keep secrets out of the
+graph rather than relying on the blacklist. Reads resolve `((block refs))` non-lossily (the resolved block's
 `uuid`/`status` is kept so you can act on it). Results go out as compact JSON, and a
 block carries only the fields it has: empty ones are left out, and `raw_content`
 appears only when it differs from `text` — on a busy journal that is a third of the

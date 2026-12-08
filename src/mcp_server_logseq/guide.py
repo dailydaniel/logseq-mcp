@@ -65,7 +65,9 @@ NOT mean it is empty. Use `list_pages(prefix="{prefix}")` to see the child pages
 - `:block/tags` (page-level `tags` property) is NOT the same relation as
   `:block/refs` (inline #tag / wiki-links inside a block).
 - **Reads are GLOBAL** (whole graph). Only **writes** are confined to `{prefix}/`.
-  A blacklist additionally redacts specific named pages.
+  A blacklist additionally redacts specific named pages, every block that
+  references them and everything under those blocks; in a raw (non-pull)
+  `datascript_query` result their text comes back as `<excluded value>`.
 - Datalog sandbox: `clojure.string/includes?`, `starts-with?`, `re-find`,
   `re-pattern` work; `clojure.string/lower-case` does NOT (use a `(?i)` regex).
   No nested function calls in one `:where` clause — bind intermediates separately.

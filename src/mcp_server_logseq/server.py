@@ -16,7 +16,7 @@ from typing import Annotated, Any, Callable, Optional
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from .blacklist import Blacklist, canon_page_name
+from .blacklist import Blacklist, canon_page_name, taint_query
 from .client import LogseqClient
 from . import audit
 from . import filesearch as fs
@@ -108,17 +108,32 @@ def _cfg() -> AppConfig:
 
 
 def _blacklist() -> Blacklist:
+    """The configured blacklist, page names only (enough for page exclusion)."""
     return Blacklist(_cfg().blacklist.pages)
+
+
+async def _loaded_blacklist() -> Blacklist:
+    """The blacklist with its tainted blocks loaded — needed before returning blocks.
+
+    One query per blacklisted page; a failing query fails the tool call rather
+    than returning unfiltered text.
+    """
+    bl = _blacklist()
+    for page in bl.pages:
+        rows = await get_client().call("logseq.DB.datascriptQuery", [taint_query(page)])
+        bl.load_taint(rows or [])
+    return bl
 
 
 def _read_depth(override: Optional[int]) -> int:
     return _cfg().read.resolve_depth if override is None else max(0, override)
 
 
-async def _finalize(blocks: list[dict], depth: int) -> list[dict]:
+async def _finalize(blocks: list[dict], depth: int, bl: Optional[Blacklist] = None) -> list[dict]:
     """Resolve refs (if depth>0), then drop/redact via blacklist."""
     client = get_client()
-    bl = _blacklist()
+    if bl is None:
+        bl = await _loaded_blacklist()
     if depth > 0:
         await rsv.resolve_refs(client, blocks, depth, bl)
     if bl.active:
@@ -176,7 +191,7 @@ async def _resolve_journal_pages(days: list[int]) -> list[str]:
 
 async def _search_files(query: str, regex: bool, case_sensitive: bool, exclude_journals: bool, top_k: int = 50) -> list[dict]:
     files_path = _cfg().search.files_path
-    bl = _blacklist()
+    bl = await _loaded_blacklist()
     candidate_files = fs.find_candidate_files(files_path, query, regex, case_sensitive)
 
     pages: list[str] = []
@@ -200,7 +215,7 @@ async def _search_files(query: str, regex: bool, case_sensitive: bool, exclude_j
     results: list[dict] = []
     for page in ordered:
         tree = await get_client().call("logseq.Editor.getPageBlocksTree", [page]) or []
-        blocks = await _finalize([normalize_block(b) for b in tree], 0)
+        blocks = await _finalize([normalize_block(b) for b in tree], 0, bl)
         for b in _flatten(blocks):
             if not b.get("redacted") and matcher(b.get("text") or ""):
                 results.append({"uuid": b["uuid"], "page": page, "status": b["status"], "text": b["text"]})
@@ -391,11 +406,13 @@ async def datascript_query(
 ) -> dict:
     """Run a raw Datalog query against the graph (advanced)."""
     rows = await q.run_datascript(get_client(), query, inputs, rules)
+    bl = await _loaded_blacklist()
     blocks = [normalize_block(b) for b in q.flatten_pull_rows(rows)]
     if blocks:
-        blocks = await _finalize(blocks, _read_depth(None))
+        blocks = await _finalize(blocks, _read_depth(None), bl)
         return {"count": len(blocks), "results": blocks}
-    return {"count": len(rows), "results": rows}  # non-pull shape: return raw rows
+    # non-pull shape: raw rows, with tainted text replaced
+    return {"count": len(rows), "results": bl.scrub(rows) if bl.active else rows}
 
 
 # ---------------------------------------------------------------------------
