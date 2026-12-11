@@ -1,9 +1,10 @@
 # App API v1 (REST for the Kvali iOS app)
 
-**Status: design contract, not implemented yet.** It describes the REST layer
-that will be added next to the MCP endpoint so a native phone app (Kvali) can
-read and edit the graph. Implementation lands in small steps, each in its own
-PR; this file changes with them.
+**Status: design contract, partly implemented** (step 2 of §7: the listener,
+device tokens, `kvali devices` and `GET /meta`). It describes the REST layer
+next to the MCP endpoint so a native phone app (Kvali) can read and edit the
+graph. Implementation lands in small steps, each in its own PR; this file
+changes with them.
 
 Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
 
@@ -13,7 +14,8 @@ Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
   - **MCP** (`/mcp`) on its current port, shared agent token, unchanged.
   - **REST** (`/app/v1`) on a separate port, per-device tokens.
 - Both share the same rules: blacklist, write lock, read-back after writes.
-- REST binds to `127.0.0.1` only. Clients reach it through
+- REST binds to `127.0.0.1` only (`--app-host`; in Docker it listens on
+  `0.0.0.0` inside the container and is published on the host's `127.0.0.1`). Clients reach it through
   `tailscale serve` (`https://<host>.<tailnet>.ts.net` on port 443 →
   `http://127.0.0.1:<rest-port>`), so the app needs no ATS exception and the
   port is never exposed directly. The tailnet ACL lets the app's tag reach only
@@ -30,8 +32,7 @@ Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
 
 The app is its own tailnet node (TailscaleKit inside the app, no system VPN).
 
-`kvali pair` (a CLI command that will ship with this package; exact name
-settled at implementation):
+`kvali pair` (the `kvali` command ships with this package; `pair` is step 5):
 1. Mints a one-off, pre-approved, 10-minute node auth key tagged
    `tag:kvali-app` through a Tailscale OAuth client. The OAuth client has only
    the scopes it needs (auth keys, devices); its secret lives next to the
@@ -49,9 +50,13 @@ settled at implementation):
 Both secrets in the QR are single-use and short-lived.
 
 Revocation is server-side only: `kvali devices` lists devices,
-`kvali devices revoke <id>` kills the token and removes the app's node from the
-tailnet. There is no revoke endpoint: a stolen phone must not be able to revoke
-the other devices.
+`kvali devices revoke <id>` kills the token and (from step 5, through the
+OAuth client) removes the app's node from the tailnet; until then the node is
+removed by hand in the admin console. There is no revoke endpoint: a stolen
+phone must not be able to revoke the other devices.
+
+`kvali devices add <name>` mints a token by hand, for development and manual
+setups. It prints the token once, alone on stdout.
 
 ## 3. Roles
 
@@ -73,8 +78,10 @@ the other devices.
   "contamination" through path refs — with the same code reads use. Hidden
   things answer **404**, not 403 (403 would reveal they exist).
 - Write responses (`{block}`, `current` in a 409) go through the same filter.
-- Server state (devices, pairing codes, audit) is a SQLite file in its own
-  writable directory, separate from the read-only config.
+- Server state (devices, pairing codes, audit) is a SQLite file
+  (`state.sqlite3`, owner-only) in its own writable directory
+  (`LOGSEQ_MCP_STATE_DIR`), separate from the read-only config. Tokens are
+  `kvali_` + 256 random bits.
 
 ## 4. Common rules
 
@@ -83,6 +90,8 @@ the other devices.
   and times the app sends (journal `date`/`time`) are the owner's wall clock
   and are taken as is. Card properties keep Logseq's own format (§6).
 - `Authorization: Bearer <device token>` on every call except `POST /pair`.
+  The token is checked before routing: without one, every path answers 401,
+  so a stranger cannot map the API.
 - **One write at a time.** A single lock covers all writes (REST and MCP); the
   server reads the block back before answering 200. Rapid single writes on a
   live graph have been seen to lose blocks, which is why writes already wait
@@ -105,12 +114,14 @@ the other devices.
 | HTTP | `code` | When |
 | --- | --- | --- |
 | 400 | `bad_request` | invalid fields |
-| 401 | `unauthorized` | missing or revoked token |
+| 401 | `unauthorized` | missing, unknown or revoked token |
 | 404 | `not_found` | no such page/block, or hidden by the blacklist |
 | 409 | `conflict` | `base` or expected marker differs (`current` = the block now); card reviewed elsewhere meanwhile (`current` = the card now) |
+| 405 | `method_not_allowed` | known path, wrong method |
 | 410 | `code_expired` | pairing code expired or used |
 | 422 | `client_id_reused` | same `client_id`, different content |
 | 422 | `unsupported` | e.g. moving the date of a repeating task (`.+1w`) — not in v1 |
+| 500 | `internal_error` | a server bug; details only in the server log |
 | 502 | `backend_error` | Logseq returned an error |
 | 503 | `backend_down` | Logseq is unreachable |
 

@@ -1,0 +1,16 @@
+"""App API v1: a REST layer for a native phone app, next to the MCP endpoint.
+
+The contract is `docs/app-api-v1.md`. It runs as a second listener in the same
+process as `/mcp` (so both will share one write lock), on its own port, with
+its own per-device tokens: an agent's MCP token is not valid here, and a
+device token is not valid on `/mcp`.
+
+- `devices.py` — device tokens and roles in a SQLite state file.
+- `api.py`     — the Starlette app: token check, JSON errors, endpoints.
+- `cli.py`     — the `kvali` command (`kvali devices ...`).
+"""
+
+from .api import build_app
+from .devices import Device, DeviceStore, StateError, default_state_dir
+
+__all__ = ["Device", "DeviceStore", "StateError", "build_app", "default_state_dir"]

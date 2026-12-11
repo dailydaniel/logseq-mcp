@@ -9,6 +9,13 @@
 #   LOGSEQ_API_TOKEN       Logseq authorization token (server -> Logseq)
 #   LOGSEQ_MCP_HTTP_TOKEN  bearer token clients must send (phone -> this server)
 #
+# Optional App API (REST for the Kvali app, docs/app-api-v1.md) on a second port:
+#   -e LOGSEQ_MCP_APP_PORT=8001 -e LOGSEQ_MCP_APP_HOST=0.0.0.0 \
+#   -p 127.0.0.1:8001:8001 -v /path/to/state-dir:/state
+# 0.0.0.0 is inside the container only; publish it on the host's 127.0.0.1 and
+# put `tailscale serve` in front. Device tokens live in /state: without the
+# volume they are lost when the container is recreated.
+#
 # Example:
 #   docker build -t logseq-mcp .
 #   docker run --rm -p 8000:8000 \
@@ -39,7 +46,8 @@ RUN uv sync --frozen --no-dev
 ENV LOGSEQ_API_URL=http://host.docker.internal:12315 \
     LOGSEQ_MCP_TRANSPORT=streamable-http \
     LOGSEQ_MCP_HOST=0.0.0.0 \
-    LOGSEQ_MCP_PORT=8000
+    LOGSEQ_MCP_PORT=8000 \
+    LOGSEQ_MCP_STATE_DIR=/state
 
 EXPOSE 8000
 
