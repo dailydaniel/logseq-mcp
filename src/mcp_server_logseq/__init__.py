@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
+import sys
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -13,8 +16,49 @@ from .config import ConfigError, default_config_path, load_config
 from .server import config, mcp
 
 
-def _run_streamable_http(host: str, port: int, http_token: str | None) -> None:
-    """Serve over Streamable HTTP, gated by a bearer token."""
+async def _serve_all(servers: list) -> None:
+    """Run uvicorn servers side by side in one event loop; when one stops (a
+    signal, a failed bind), stop the others too, so the process never limps on
+    with half its listeners."""
+    tasks = [asyncio.create_task(s.serve()) for s in servers]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for s in servers:
+            s.should_exit = True
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for task in tasks:
+        if not task.cancelled() and task.exception() is not None:
+            raise task.exception()
+
+
+def _rest_server(app_host: str, app_port: int, state_dir: Path):
+    """The App API (REST, per-device tokens) as a uvicorn server on its own port."""
+    import uvicorn
+
+    from .rest import DeviceStore, StateError, build_app
+
+    try:
+        store = DeviceStore(state_dir)
+    except StateError as exc:
+        raise SystemExit(f"App API: {exc}")
+    active = sum(1 for d in store.list() if not d.revoked)
+    print(
+        f"App API: http://{app_host}:{app_port}/app/v1 "
+        f"(state {store.path}, {active} active device(s))",
+        file=sys.stderr,
+    )
+    return uvicorn.Server(uvicorn.Config(build_app(store), host=app_host, port=app_port))
+
+
+def _run_streamable_http(
+    host: str,
+    port: int,
+    http_token: str | None,
+    rest: Optional[tuple[str, int, Path]] = None,
+) -> None:
+    """Serve over Streamable HTTP, gated by a bearer token; with `rest`
+    (host, port, state dir), also serve the App API in the same process."""
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
 
@@ -39,7 +83,15 @@ def _run_streamable_http(host: str, port: int, http_token: str | None) -> None:
     app = mcp.streamable_http_app()
     app.add_middleware(BearerAuthMiddleware, token=http_token)
 
-    uvicorn.run(app, host=host, port=port)
+    if rest is None:
+        uvicorn.run(app, host=host, port=port)
+        return
+    # One process, two listeners: both will share one write lock (contract §1).
+    servers = [
+        uvicorn.Server(uvicorn.Config(app, host=host, port=port)),
+        _rest_server(*rest),
+    ]
+    asyncio.run(_serve_all(servers))
 
 
 def main() -> None:
@@ -76,7 +128,40 @@ def main() -> None:
         default=os.getenv("LOGSEQ_MCP_HTTP_TOKEN"),
         help="Bearer token required from clients on the streamable-http endpoint",
     )
+    parser.add_argument(
+        "--app-port",
+        type=int,
+        default=int(os.getenv("LOGSEQ_MCP_APP_PORT") or 0) or None,
+        help=(
+            "Also serve the App API (REST for the Kvali app, docs/app-api-v1.md) "
+            "on this port; off when unset. Needs --transport streamable-http"
+        ),
+    )
+    parser.add_argument(
+        "--app-host",
+        default=os.getenv("LOGSEQ_MCP_APP_HOST", "127.0.0.1"),
+        help="Host for the App API (default 127.0.0.1: reach it via `tailscale serve`)",
+    )
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help=(
+            "Writable directory for server state (App API devices); default "
+            "LOGSEQ_MCP_STATE_DIR, else ~/.local/state/logseq-mcp"
+        ),
+    )
     args = parser.parse_args()
+
+    rest = None
+    if args.app_port:
+        if args.transport != "streamable-http":
+            parser.error("--app-port needs --transport streamable-http")
+        if args.app_port == args.port:
+            parser.error("--app-port must differ from --port")
+        from .rest import default_state_dir
+
+        state_dir = Path(args.state_dir) if args.state_dir else default_state_dir()
+        rest = (args.app_host, args.app_port, state_dir)
 
     token = args.api_key or os.getenv("LOGSEQ_API_TOKEN")
     if not token:
@@ -95,7 +180,7 @@ def main() -> None:
     server.register_dynamic_tools()
 
     if args.transport == "streamable-http":
-        _run_streamable_http(args.host, args.port, args.http_token)
+        _run_streamable_http(args.host, args.port, args.http_token, rest)
     else:
         mcp.run(transport="stdio")
 

@@ -175,6 +175,25 @@ distinct secret from `LOGSEQ_API_TOKEN`:
 > tunnel — no domains, nginx, or certificates. (`tailscale serve` can add TLS
 > if you want `https://`.)
 
+### App API (REST for the Kvali app)
+
+An optional second listener serves a REST API for a native phone app, with
+its own per-device tokens (an MCP token is not valid there, nor a device token
+on `/mcp`). Contract and roadmap: [`docs/app-api-v1.md`](docs/app-api-v1.md).
+So far: the listener, device tokens and `GET /app/v1/meta`.
+
+```bash
+mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001
+# App API: http://127.0.0.1:8001/app/v1 — put `tailscale serve` in front
+kvali devices add "iPhone"    # prints the device token once
+kvali devices                 # list
+kvali devices revoke <id>     # the token stops working at once
+```
+
+Env vars: `LOGSEQ_MCP_APP_PORT` (off when unset), `LOGSEQ_MCP_APP_HOST`
+(default `127.0.0.1`), `LOGSEQ_MCP_STATE_DIR` (devices live in
+`state.sqlite3` there; default `~/.local/state/logseq-mcp`).
+
 ## Docker
 
 Build once:
@@ -213,6 +232,11 @@ docker run -d --name logseq-mcp --restart unless-stopped -p 8000:8000 \
 - `-v .../graph:/graph` — your Logseq graph folder (read-only), for file search.
 - `-e TZ=<zone>` — local time for audit-log timestamps (image bundles `tzdata`;
   the clock is UTC otherwise).
+- App API (optional): add `-e LOGSEQ_MCP_APP_PORT=8001 -e LOGSEQ_MCP_APP_HOST=0.0.0.0
+  -p 127.0.0.1:8001:8001 -v /path/to/state-dir:/state`. `0.0.0.0` is inside the
+  container only; the host publishes it on `127.0.0.1`. Without the `/state`
+  volume, device tokens are lost when the container is recreated. Manage
+  devices with `docker exec <container> uv run --no-dev kvali devices`.
 
 The container serves Streamable HTTP on port 8000 and talks to a Logseq running
 on the **host**. On Docker Desktop (macOS/Windows) the default
