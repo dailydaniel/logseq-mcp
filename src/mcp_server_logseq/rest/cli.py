@@ -12,6 +12,10 @@ endpoint on purpose: a stolen phone must not be able to revoke the other devices
 pairing (`kvali pair`, a later step). It prints the token alone on stdout and
 everything else on stderr, so `kvali devices add NAME > token.txt` captures
 just the token.
+
+The state file must already exist (the server creates it when started with the
+App API on): a fresh file at a wrong path would hand out tokens the running
+server never sees. Every command names the file it used, on stderr.
 """
 
 from __future__ import annotations
@@ -77,10 +81,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     load_dotenv()
     args = _parser().parse_args(argv)
     try:
-        store = DeviceStore(args.state_dir or default_state_dir())
+        store = DeviceStore(args.state_dir or default_state_dir(), create=False)
     except StateError as exc:
         print(f"kvali: {exc}", file=sys.stderr)
         return 1
+    print(f"state: {store.path}", file=sys.stderr)
 
     action = args.action or "list"
     try:

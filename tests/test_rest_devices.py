@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import sqlite3
 import stat
 
@@ -148,3 +149,32 @@ def test_a_corrupt_state_file_is_a_clear_error(tmp_path) -> None:
     (tmp_path / "state.sqlite3").write_bytes(b"this is not sqlite" * 100)
     with pytest.raises(StateError):
         DeviceStore(tmp_path)
+
+
+def test_create_false_refuses_a_missing_file_and_creates_nothing(tmp_path) -> None:
+    with pytest.raises(StateError, match="no state file"):
+        DeviceStore(tmp_path / "state", create=False)
+    assert not (tmp_path / "state").exists()
+    DeviceStore(tmp_path / "state")
+    assert DeviceStore(tmp_path / "state", create=False).list() == []
+
+
+def test_an_existing_loose_dir_and_file_are_tightened(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir(mode=0o755)
+    os.chmod(state, 0o755)
+    DeviceStore(state)
+    os.chmod(state / "state.sqlite3", 0o644)
+    store = DeviceStore(state)
+    assert stat.S_IMODE(store.state_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+def test_sqlite_failures_surface_as_state_errors(store) -> None:
+    os.chmod(store.path, 0o400)
+    try:
+        with pytest.raises(StateError, match="readonly"):
+            store.add("iPhone")
+    finally:
+        os.chmod(store.path, 0o600)

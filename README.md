@@ -192,7 +192,9 @@ kvali devices revoke <id>     # the token stops working at once
 
 Env vars: `LOGSEQ_MCP_APP_PORT` (off when unset), `LOGSEQ_MCP_APP_HOST`
 (default `127.0.0.1`), `LOGSEQ_MCP_STATE_DIR` (devices live in
-`state.sqlite3` there; default `~/.local/state/logseq-mcp`).
+`state.sqlite3` there; default `~/.local/state/logseq-mcp`). The server
+creates the state file on start; `kvali` uses the same variable and refuses to
+run where no state file exists, so it never mints tokens the server can't see.
 
 ## Docker
 

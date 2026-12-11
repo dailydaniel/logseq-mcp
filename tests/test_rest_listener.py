@@ -40,15 +40,16 @@ def clean_env(tmp_path) -> dict:
         LOGSEQ_API_URL="http://127.0.0.1:9",
         LOGSEQ_MCP_CONFIG=str(tmp_path / "no-config.toml"),
         LOGSEQ_MCP_HTTP_TOKEN="agent-secret",
-        TZ="Asia/Tbilisi",
+        TZ="Europe/Berlin",
     )
     return env
 
 
-def launch(tmp_path, *args: str) -> subprocess.Popen:
+def launch(tmp_path, *args: str, env: dict | None = None) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-c", LAUNCH, *args],
-        env=clean_env(tmp_path),
+        env={**clean_env(tmp_path), **(env or {})},
+        stdin=subprocess.DEVNULL,
         cwd=tmp_path,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -86,7 +87,7 @@ def test_mcp_and_the_app_api_run_side_by_side_with_separate_tokens(tmp_path) -> 
 
         ok = httpx.get(meta, headers={"Authorization": f"Bearer {device_token}"})
         assert ok.status_code == 200
-        assert ok.json()["timezone"] == "Asia/Tbilisi"
+        assert ok.json()["timezone"] == "Europe/Berlin"
         # Each listener accepts only its own kind of token.
         assert httpx.get(meta, headers={"Authorization": "Bearer agent-secret"}).status_code == 401
         assert httpx.post(mcp, headers={"Authorization": f"Bearer {device_token}"}).status_code == 401
@@ -127,3 +128,52 @@ def test_bad_app_port_combinations_are_refused(tmp_path, args, message) -> None:
     out, _ = proc.communicate(timeout=20)
     assert proc.returncode == 2
     assert message in out
+
+
+def test_sigint_stops_both_listeners_without_a_traceback(tmp_path) -> None:
+    mcp_port, app_port = free_port(), free_port()
+    proc = launch(
+        tmp_path,
+        "--transport", "streamable-http", "--port", str(mcp_port),
+        "--app-port", str(app_port), "--state-dir", str(tmp_path / "state"),
+    )
+    wait_up(f"http://127.0.0.1:{app_port}/app/v1/meta", proc)
+    wait_up(f"http://127.0.0.1:{mcp_port}/mcp", proc)
+    proc.send_signal(signal.SIGINT)
+    out, _ = proc.communicate(timeout=15)
+    assert proc.returncode == 0
+    assert "Traceback" not in out
+    assert out.count("Application shutdown complete") == 2
+
+
+@pytest.mark.parametrize("busy", ["mcp", "app"])
+def test_a_port_in_use_stops_the_process_cleanly(tmp_path, busy) -> None:
+    """One listener failing to bind takes the other down, exit 1, no traceback."""
+    with socket.socket() as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen()
+        taken = blocker.getsockname()[1]
+        mcp_port = taken if busy == "mcp" else free_port()
+        app_port = taken if busy == "app" else free_port()
+        proc = launch(
+            tmp_path,
+            "--transport", "streamable-http", "--port", str(mcp_port),
+            "--app-port", str(app_port), "--state-dir", str(tmp_path / "state"),
+        )
+        try:
+            out, _ = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            pytest.fail("server kept running with one listener down")
+    assert proc.returncode == 1
+    assert "address already in use" in out.lower()
+    assert "Traceback" not in out
+
+
+def test_a_bad_app_port_in_the_environment_is_a_clear_error(tmp_path) -> None:
+    proc = launch(
+        tmp_path, "--transport", "streamable-http", env={"LOGSEQ_MCP_APP_PORT": "eighty"}
+    )
+    out, _ = proc.communicate(timeout=20)
+    assert proc.returncode == 2
+    assert "LOGSEQ_MCP_APP_PORT must be a port number" in out

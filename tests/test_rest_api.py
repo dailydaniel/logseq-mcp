@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime
+import re
 
 import pytest
 from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from mcp_server_logseq.rest import DeviceStore, build_app
 from mcp_server_logseq.rest import api as rest_api
@@ -107,13 +109,22 @@ def test_a_request_updates_the_device_last_seen(client, store) -> None:
 
 
 def test_the_timezone_is_the_iana_name_from_tz(monkeypatch) -> None:
-    monkeypatch.setenv("TZ", "Asia/Tbilisi")
-    assert rest_api.server_timezone() == "Asia/Tbilisi"
+    monkeypatch.setenv("TZ", "America/Chicago")
+    assert rest_api.server_timezone() == "America/Chicago"
     monkeypatch.setenv("TZ", ":Europe/Berlin")
     assert rest_api.server_timezone() == "Europe/Berlin"
 
 
-def test_an_unknown_tz_falls_back_to_a_name_or_an_offset(monkeypatch) -> None:
-    monkeypatch.setenv("TZ", "Not/AZone")
-    tz = rest_api.server_timezone()
-    assert tz != "Not/AZone" and tz
+@pytest.mark.parametrize("value", ["Not/AZone", "XYZ-9", ""])
+def test_a_tz_that_is_not_a_zone_name_is_reported_as_an_offset(monkeypatch, value) -> None:
+    """Set TZ rules the clock, so /etc/localtime's name would be a lie."""
+    monkeypatch.setenv("TZ", value)
+    assert re.fullmatch(r"UTC[+-]\d\d:\d\d", rest_api.server_timezone())
+
+
+def test_websockets_are_refused_even_with_a_token(client, store) -> None:
+    _, token = store.add("iPhone")
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with client.websocket_connect("/app/v1/meta", headers=auth(token)):
+            pass
+    assert exc.value.code == 1008

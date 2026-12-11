@@ -114,7 +114,7 @@ setups. It prints the token once, alone on stdout.
 | HTTP | `code` | When |
 | --- | --- | --- |
 | 400 | `bad_request` | invalid fields |
-| 401 | `unauthorized` | missing or revoked token |
+| 401 | `unauthorized` | missing, unknown or revoked token |
 | 404 | `not_found` | no such page/block, or hidden by the blacklist |
 | 409 | `conflict` | `base` or expected marker differs (`current` = the block now); card reviewed elsewhere meanwhile (`current` = the card now) |
 | 405 | `method_not_allowed` | known path, wrong method |

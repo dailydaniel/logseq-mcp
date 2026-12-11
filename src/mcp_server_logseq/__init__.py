@@ -16,20 +16,32 @@ from .config import ConfigError, default_config_path, load_config
 from .server import config, mcp
 
 
-async def _serve_all(servers: list) -> None:
+async def _serve_one(server) -> int:
+    """Run one uvicorn server; return its exit code.
+
+    uvicorn reports a failed bind (or a failed startup) with `sys.exit(1)` from
+    inside `serve()`. A SystemExit escaping a task skips asyncio's bookkeeping
+    and cancels the other listener mid-flight, so catch it here instead.
+    """
+    try:
+        await server.serve()
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1
+    return 0
+
+
+async def _serve_all(servers: list) -> int:
     """Run uvicorn servers side by side in one event loop; when one stops (a
-    signal, a failed bind), stop the others too, so the process never limps on
-    with half its listeners."""
-    tasks = [asyncio.create_task(s.serve()) for s in servers]
+    signal, a failed bind), stop the others gracefully too, so the process
+    never limps on with half its listeners. Returns the worst exit code."""
+    tasks = [asyncio.create_task(_serve_one(s)) for s in servers]
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
         for s in servers:
             s.should_exit = True
-        await asyncio.gather(*tasks, return_exceptions=True)
-    for task in tasks:
-        if not task.cancelled() and task.exception() is not None:
-            raise task.exception()
+        codes = await asyncio.gather(*tasks)
+    return max(codes)
 
 
 def _rest_server(app_host: str, app_port: int, state_dir: Path):
@@ -91,7 +103,14 @@ def _run_streamable_http(
         uvicorn.Server(uvicorn.Config(app, host=host, port=port)),
         _rest_server(*rest),
     ]
-    asyncio.run(_serve_all(servers))
+    try:
+        code = asyncio.run(_serve_all(servers))
+    except KeyboardInterrupt:
+        # After a graceful Ctrl+C uvicorn re-raises SIGINT; uvicorn.run
+        # swallows the resulting KeyboardInterrupt, and so do we.
+        code = 0
+    if code:
+        raise SystemExit(code)
 
 
 def main() -> None:
@@ -131,10 +150,11 @@ def main() -> None:
     parser.add_argument(
         "--app-port",
         type=int,
-        default=int(os.getenv("LOGSEQ_MCP_APP_PORT") or 0) or None,
+        default=None,
         help=(
             "Also serve the App API (REST for the Kvali app, docs/app-api-v1.md) "
-            "on this port; off when unset. Needs --transport streamable-http"
+            "on this port; env LOGSEQ_MCP_APP_PORT; off when unset. Needs "
+            "--transport streamable-http (the env var is ignored under stdio)"
         ),
     )
     parser.add_argument(
@@ -153,9 +173,18 @@ def main() -> None:
     args = parser.parse_args()
 
     rest = None
-    if args.app_port:
-        if args.transport != "streamable-http":
-            parser.error("--app-port needs --transport streamable-http")
+    if args.app_port is not None and args.transport != "streamable-http":
+        parser.error("--app-port needs --transport streamable-http")
+    if args.app_port is None and args.transport == "streamable-http":
+        env_port = os.getenv("LOGSEQ_MCP_APP_PORT", "").strip()
+        if env_port:
+            try:
+                args.app_port = int(env_port)
+            except ValueError:
+                parser.error(f"LOGSEQ_MCP_APP_PORT must be a port number, got {env_port!r}")
+    if args.app_port is not None:
+        if not 0 < args.app_port < 65536:
+            parser.error(f"--app-port must be 1–65535, got {args.app_port}")
         if args.app_port == args.port:
             parser.error("--app-port must differ from --port")
         from .rest import default_state_dir

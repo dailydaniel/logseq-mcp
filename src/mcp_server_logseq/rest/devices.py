@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import functools
 import hashlib
 import os
 import secrets
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional, TypeVar
 
 STATE_FILE = "state.sqlite3"
 TOKEN_PREFIX = "kvali_"
@@ -31,22 +32,29 @@ PLATFORM_MAX = 32
 LAST_SEEN_EVERY = datetime.timedelta(seconds=60)
 # Longer bearer values are rejected before hashing.
 _TOKEN_MAX = 256
+# How long a call waits for another writer (the CLI, another request) to
+# finish. The last-seen write gives up sooner: it is not worth delaying a call.
+BUSY_TIMEOUT = 5.0
+LAST_SEEN_TIMEOUT = 1.0
 
-# Migration N (1-based) brings the schema from version N-1 to N; the current
-# version is kept in `PRAGMA user_version`. Later steps append, never edit.
-_MIGRATIONS: tuple[str, ...] = (
-    """
-    CREATE TABLE devices (
-        id           TEXT PRIMARY KEY,
-        name         TEXT NOT NULL,
-        platform     TEXT NOT NULL,
-        role         TEXT NOT NULL CHECK (role IN ('owner')),
-        token_sha256 TEXT NOT NULL UNIQUE,
-        created_at   TEXT NOT NULL,
-        last_seen_at TEXT,
-        revoked_at   TEXT
-    );
-    """,
+# Migration N (1-based) brings the schema from version N-1 to N; each is a
+# tuple of single statements. The current version is kept in
+# `PRAGMA user_version`. Later steps append, never edit.
+_MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    (
+        """
+        CREATE TABLE devices (
+            id           TEXT PRIMARY KEY,
+            name         TEXT NOT NULL,
+            platform     TEXT NOT NULL,
+            role         TEXT NOT NULL CHECK (role IN ('owner')),
+            token_sha256 TEXT NOT NULL UNIQUE,
+            created_at   TEXT NOT NULL,
+            last_seen_at TEXT,
+            revoked_at   TEXT
+        )
+        """,
+    ),
 )
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -110,6 +118,22 @@ def _device(row: tuple) -> Device:
     return Device(*row)
 
 
+_T = TypeVar("_T")
+
+
+def _state_errors(method: Callable[..., _T]) -> Callable[..., _T]:
+    """Turn SQLite failures (locked, read-only, corrupt) into StateError."""
+
+    @functools.wraps(method)
+    def wrapper(self: "DeviceStore", *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except sqlite3.Error as exc:
+            raise StateError(f"{self.path}: {exc}") from exc
+
+    return wrapper
+
+
 class DeviceStore:
     """Devices and their token hashes in `<state_dir>/state.sqlite3`."""
 
@@ -117,10 +141,22 @@ class DeviceStore:
         self,
         state_dir: Path | str,
         clock: Callable[[], datetime.datetime] = _utc_now,
+        create: bool = True,
     ) -> None:
+        """Open the state file, creating it (and the directory) when `create`.
+
+        `create=False` is for the CLI: if the server was started with another
+        state dir, a fresh empty file here would hand out tokens that never work.
+        """
         self.state_dir = Path(state_dir).expanduser()
         self.path = self.state_dir / STATE_FILE
         self._clock = clock
+        if not create and not self.path.is_file():
+            raise StateError(
+                f"no state file at {self.path}. Start the server with the App API on "
+                "(--app-port) once, or point at its state dir (--state-dir or "
+                "LOGSEQ_MCP_STATE_DIR)"
+            )
         try:
             self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             if not self.path.exists():
@@ -129,30 +165,35 @@ class DeviceStore:
                 os.close(fd)
         except OSError as exc:
             raise StateError(f"cannot use state directory {self.state_dir}: {exc}") from exc
+        # An existing (e.g. bind-mounted) directory or file keeps whatever mode
+        # it had; tighten it, best-effort (some mounts refuse chmod).
+        with contextlib.suppress(OSError):
+            os.chmod(self.state_dir, 0o700)
+        with contextlib.suppress(OSError):
+            os.chmod(self.path, 0o600)
         self._migrate()
 
     # -- plumbing ---------------------------------------------------------
 
     @contextlib.contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        try:
-            conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
-        except sqlite3.Error as exc:
-            raise StateError(f"cannot open {self.path}: {exc}") from exc
+    def _connect(self, timeout: float = BUSY_TIMEOUT) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
         try:
             yield conn
         finally:
             conn.close()
 
     @contextlib.contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def _write(self, timeout: float = BUSY_TIMEOUT) -> Iterator[sqlite3.Connection]:
         """One write transaction, taken up front so two writers queue, not fail."""
-        with self._connect() as conn:
+        with self._connect(timeout) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
             except BaseException:
-                conn.execute("ROLLBACK")
+                # Never let a failed rollback hide the error that caused it.
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
 
@@ -166,17 +207,17 @@ class DeviceStore:
                         f"server's {SCHEMA_VERSION}: upgrade the server, or restore "
                         "the state file from before the newer version ran"
                     )
-                for script in _MIGRATIONS[version:]:
-                    for statement in script.split(";"):
-                        if statement.strip():
-                            conn.execute(statement)
+                for migration in _MIGRATIONS[version:]:
+                    for statement in migration:
+                        conn.execute(statement)
                 if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        except sqlite3.DatabaseError as exc:
+        except sqlite3.Error as exc:
             raise StateError(f"cannot use {self.path}: {exc}") from exc
 
     # -- devices ----------------------------------------------------------
 
+    @_state_errors
     def add(self, name: str, platform: str = "ios", role: str = "owner") -> tuple[Device, str]:
         """Add a device; return it and its token. The token is not stored and is
         never shown again."""
@@ -205,6 +246,7 @@ class DeviceStore:
             return Device(device_id, name, platform, role, created, None, None), token
         raise StateError("could not allocate a device id")  # pragma: no cover
 
+    @_state_errors
     def authenticate(self, token: Optional[str]) -> Optional[Device]:
         """The active device holding this token, or None. Updates last seen."""
         if not token or len(token) > _TOKEN_MAX:
@@ -223,7 +265,7 @@ class DeviceStore:
             seen = _stamp(now)
             # Best-effort: a busy state file must not turn a valid token into a 401.
             with contextlib.suppress(sqlite3.OperationalError):
-                with self._write() as conn:
+                with self._write(LAST_SEEN_TIMEOUT) as conn:
                     conn.execute(
                         "UPDATE devices SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
                         (seen, device.id),
@@ -231,6 +273,7 @@ class DeviceStore:
                 device = Device(**{**device.__dict__, "last_seen_at": seen})
         return device
 
+    @_state_errors
     def get(self, device_id: str) -> Optional[Device]:
         with self._connect() as conn:
             row = conn.execute(
@@ -238,6 +281,7 @@ class DeviceStore:
             ).fetchone()
         return _device(row) if row else None
 
+    @_state_errors
     def list(self) -> list[Device]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -245,6 +289,7 @@ class DeviceStore:
             ).fetchall()
         return [_device(r) for r in rows]
 
+    @_state_errors
     def revoke(self, device_id: str) -> Optional[Device]:
         """Revoke a device's token. None if there is no such device; revoking
         twice keeps the first revocation time."""

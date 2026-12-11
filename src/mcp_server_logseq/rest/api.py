@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Optional
 
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.websockets import WebSocketClose
 
 from .devices import Device, DeviceStore
 
@@ -58,10 +60,19 @@ class DeviceAuthMiddleware:
         self.store = store
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("path") in PUBLIC_PATHS:
+        if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
             return
-        device = self.store.authenticate(_bearer(scope))
+        if scope["type"] != "http":
+            # No websockets in v1; refuse them here so a future route can't
+            # slip past the token check.
+            await WebSocketClose(code=1008)(scope, receive, send)
+            return
+        if scope.get("path") in PUBLIC_PATHS:
+            await self.app(scope, receive, send)
+            return
+        # SQLite is blocking; keep it off the event loop that /mcp shares.
+        device = await run_in_threadpool(self.store.authenticate, _bearer(scope))
         if device is None:
             response = error(
                 401, "unauthorized", "missing, unknown or revoked device token",
@@ -84,26 +95,32 @@ def server_version() -> str:
         return "unknown"
 
 
-def server_timezone() -> str:
-    """The server's IANA zone (`Asia/Tbilisi`), else its UTC offset (`UTC+04:00`).
-
-    `today` and card schedules are computed in this zone (contract §4).
-    """
-    candidates = []
-    tz_env = os.getenv("TZ", "").lstrip(":")
-    if tz_env:
-        candidates.append(tz_env)
+def _iana(name: str) -> Optional[str]:
     try:
-        target = str(Path("/etc/localtime").resolve())
-        if "zoneinfo/" in target:
-            candidates.append(target.split("zoneinfo/", 1)[1])
-    except OSError:  # pragma: no cover
-        pass
-    for name in candidates:
+        zoneinfo.ZoneInfo(name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        return None
+    return name
+
+
+def server_timezone() -> str:
+    """The server's IANA zone (`Europe/Berlin`), else its UTC offset (`UTC+01:00`).
+
+    `today` and card schedules are computed in this zone (contract §4). When
+    `TZ` is set, it alone rules the process clock: a POSIX value (`XYZ-9`) is
+    reported as an offset, never as the unrelated `/etc/localtime` zone.
+    """
+    if "TZ" in os.environ:
+        name = _iana(os.environ["TZ"].lstrip(":")) if os.environ["TZ"] else None
+    else:
+        name = None
         try:
-            zoneinfo.ZoneInfo(name)
-        except (zoneinfo.ZoneInfoNotFoundError, ValueError):
-            continue
+            target = str(Path("/etc/localtime").resolve())
+            if "zoneinfo/" in target:
+                name = _iana(target.split("zoneinfo/", 1)[1])
+        except OSError:  # pragma: no cover
+            pass
+    if name:
         return name
     offset = -(time.altzone if time.daylight and time.localtime().tm_isdst else time.timezone)
     sign = "+" if offset >= 0 else "-"
