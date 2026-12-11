@@ -1,0 +1,315 @@
+# App API v1 (REST for the Kvali iOS app)
+
+**Status: design contract, not implemented yet.** It describes the REST layer
+that will be added next to the MCP endpoint so a native phone app (Kvali) can
+read and edit the graph. Implementation lands in small steps, each in its own
+PR; this file changes with them.
+
+Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
+
+## 1. Shape
+
+- One Python process, two listeners:
+  - **MCP** (`/mcp`) on its current port, shared agent token, unchanged.
+  - **REST** (`/app/v1`) on a separate port, per-device tokens.
+- Both share the same rules: blacklist, write lock, read-back after writes.
+- REST binds to `127.0.0.1` only. Clients reach it through
+  `tailscale serve` (`https://<host>.<tailnet>.ts.net` on port 443 →
+  `http://127.0.0.1:<rest-port>`), so the app needs no ATS exception and the
+  port is never exposed directly. The tailnet ACL lets the app's tag reach only
+  port 443 on the server, so a phone cannot talk to `/mcp`, and an agent token
+  is not valid on REST. Fallback if `serve` is unavailable: plain `http://` by
+  MagicDNS name inside the tailnet (WireGuard already encrypts it) with an ATS
+  exception for that domain only.
+- Backend: any Logseq HTTP API (Logseq desktop today, a headless Logseq later).
+  The app never talks to Logseq directly.
+- Logseq reports many errors as HTTP 200 with `{"error": "..."}`. REST checks
+  that field on every call and maps it to `502 backend_error`.
+
+## 2. Pairing and devices
+
+The app is its own tailnet node (TailscaleKit inside the app, no system VPN).
+
+`kvali pair` (a CLI command that will ship with this package; exact name
+settled at implementation):
+1. Mints a one-off, pre-approved, 10-minute node auth key tagged
+   `tag:kvali-app` through a Tailscale OAuth client. The OAuth client has only
+   the scopes it needs (auth keys, devices); its secret lives next to the
+   server's other secrets, never in the repo or in config.
+2. Creates a one-off pairing code: 128 random bits, valid 10 minutes.
+3. Prints a QR code: `kvali://pair?v=1&url=<server-url>&code=<code>&ts=<node-key>`.
+4. The app shows a confirmation screen (server URL, tailnet name, "Connect").
+   Without it, a foreign QR could silently bind the phone to someone else's
+   server.
+5. The app brings up its node with the key and calls `POST /app/v1/pair`, gets
+   a device token and stores it in the Keychain (this device only, available
+   after first unlock — background Siri intents need it).
+6. A paired app refuses a new QR until the user disconnects it in settings.
+
+Both secrets in the QR are single-use and short-lived.
+
+Revocation is server-side only: `kvali devices` lists devices,
+`kvali devices revoke <id>` kills the token and removes the app's node from the
+tailnet. There is no revoke endpoint: a stolen phone must not be able to revoke
+the other devices.
+
+## 3. Roles
+
+| Role | Credentials | Can |
+| --- | --- | --- |
+| `owner` (the owner's app) | device token, REST port | read everything except the blacklist; write as the owner: journal, new blocks, block edits, task fields, card reviews |
+| `agent` | shared MCP token, MCP port | unchanged |
+
+- One token per device. The server stores only its SHA-256 hash plus id, name,
+  role, created, last seen, revoked.
+- **Owner writes go straight into the graph**, as if typed in Logseq, and sync
+  like any other edit. REST writes add **no** lines to the journal (the
+  `[audit_log]` journal lines stay for agent writes only). The server keeps a
+  technical audit in its own SQLite database: device, time, endpoint, block
+  uuid — no content.
+- **Blacklist on writes.** Agents are fenced by their write namespace; the
+  owner role has no such fence, so every REST write first checks the target
+  block's page, the insertion point (`parent`, `under`) and blacklist
+  "contamination" through path refs — with the same code reads use. Hidden
+  things answer **404**, not 403 (403 would reveal they exist).
+- Write responses (`{block}`, `current` in a 409) go through the same filter.
+- Server state (devices, pairing codes, audit) is a SQLite file in its own
+  writable directory, separate from the read-only config.
+
+## 4. Common rules
+
+- JSON, UTF-8. Dates `YYYY-MM-DD`, times `HH:MM`. Dates and times the server
+  computes (`today`, card schedules) use the server's time zone (`TZ`). Dates
+  and times the app sends (journal `date`/`time`) are the owner's wall clock
+  and are taken as is. Card properties keep Logseq's own format (§6).
+- `Authorization: Bearer <device token>` on every call except `POST /pair`.
+- **One write at a time.** A single lock covers all writes (REST and MCP); the
+  server reads the block back before answering 200. Rapid single writes on a
+  live graph have been seen to lose blocks, which is why writes already wait
+  and read back (`writes.py`). The app sends its queue one write at a time.
+- **Retries never duplicate.**
+  - New block: `client_id` *is* the future block's UUID. The server creates the
+    block with that uuid (`keepUUID`, `id::`, as `write_note` does). If a block
+    with that uuid already exists: same content → 200 with it; different →
+    422. A dropped connection between write and response can no longer create
+    a second block.
+  - Edit: if the block already equals the requested content → 200, no write.
+  - So an offline queue can create a block and edit it right away: the uuid is
+    known in advance.
+- **Editing an existing block** takes `base`: the raw block content (`content`,
+  not `text`) as the app last saw it, compared byte for byte. Mismatch → 409
+  with the current block. (Logseq may append `id::` on its own — pinned down by
+  a test.)
+- **Errors:** `{"error": {"code": "...", "message": "...", "current": {...}?}}`
+
+| HTTP | `code` | When |
+| --- | --- | --- |
+| 400 | `bad_request` | invalid fields |
+| 401 | `unauthorized` | missing or revoked token |
+| 404 | `not_found` | no such page/block, or hidden by the blacklist |
+| 409 | `conflict` | `base` or expected marker differs (`current` = the block now); card reviewed elsewhere meanwhile (`current` = the card now) |
+| 410 | `code_expired` | pairing code expired or used |
+| 422 | `client_id_reused` | same `client_id`, different content |
+| 422 | `unsupported` | e.g. moving the date of a repeating task (`.+1w`) — not in v1 |
+| 502 | `backend_error` | Logseq returned an error |
+| 503 | `backend_down` | Logseq is unreachable |
+
+## 5. Types
+
+Every field is always present: empty is `null` or `[]`. Unlike the MCP output
+(which drops empty fields to save tokens), these are stable types for Swift
+`Codable`.
+
+```
+Block {
+  uuid:       string
+  content:    string            // raw, as in the file: marker, priority, properties, dates
+  text:       string            // for display: without marker, priority, properties, dates, LOGBOOK
+  marker:     "TODO"|"DOING"|"NOW"|"LATER"|"WAITING"|"DONE"|"CANCELED"|... | null
+  priority:   "A"|"B"|"C" | null
+  scheduled:  "YYYY-MM-DD" | null
+  deadline:   "YYYY-MM-DD" | null
+  repeats:    bool              // the date has a repeater (.+1w etc.)
+  refs:       { pages: [string], tags: [string], blocks: [uuid] }
+  properties: { string: string | [string] }
+  redacted:   bool              // hidden by the blacklist: text = "<excluded block>", no children
+  children:   [Block]
+}
+
+Page {
+  name:        string           // as in Logseq, original case
+  journal_day: "YYYY-MM-DD" | null
+  properties:  { ... }
+  blocks:      [Block]
+  resolved:    { uuid: { text, marker, page } }   // to render ((refs)); hidden ones are left out
+}
+
+Task = Block + { page: string, journal_day: "YYYY-MM-DD" | null }
+
+Card {
+  block:   Block                // question = text, answer = children
+  page:    string               // the card's page; its namespace is the deck
+  state:   { interval: number|null, repeats: int, ease: number,
+             next: string|null, last_reviewed: string|null, last_score: int|null }   // the card-* properties
+  is_new:  bool                 // never reviewed
+}
+```
+
+`scheduled`, `deadline` and `repeats` are new: `normalize.py` does not parse
+`SCHEDULED:`/`DEADLINE:` lines or strip them from `text` yet.
+
+## 6. Endpoints
+
+### Service
+
+| Call | Does |
+| --- | --- |
+| `GET /app/v1/meta` | `{api: 1, server: "<version>", timezone, today}` |
+| `POST /app/v1/pair` | no token. `{code, device_name, platform}` → `{token, device}` |
+
+### Read
+
+| Call | Does |
+| --- | --- |
+| `GET /app/v1/today?date=` | `{date, journal: Page\|null, week_plan: [Task], now: [Task], cards_due: int}`; `week_plan` and `now` come from the configured `week_plan` and `now` queries |
+| `GET /app/v1/pages/{name}` | a whole page; URL-encoded name; `YYYY-MM-DD` means that day's journal |
+| `GET /app/v1/blocks/{uuid}` | `{block, page, path: [{uuid, text}]}` — the block with children and its path from the page |
+| `GET /app/v1/search?q=&limit=` | `{hits: [{block, page}]}` |
+| `GET /app/v1/tasks?marker=TODO,DOING&priority=&project=&area=work\|personal` | `{tasks: [Task]}` — all matches at once, filtered by project and work/personal area |
+
+No ETags or cursors in v1: an ETag would only save bandwidth — every read
+still asks Logseq about each blacklisted page and each ref — and `find_tasks`
+already fetches everything and filters afterwards.
+
+### Write (role `owner`)
+
+| Call | Body → response |
+| --- | --- |
+| `POST /app/v1/journal` | `{client_id, date, time, text, under?}` → `{block}`. The app always sends date and time, so a note taken offline at 23:59 lands on its own day. Missing journal page → the server creates it and checks `journal-day`. `under` must be a block in that same journal. A task marker is allowed: the owner is writing |
+| `POST /app/v1/blocks` | `{client_id, content, parent? \| page?}` → `{block}`. Appended as the last child of `parent` or at the end of `page` |
+| `PATCH /app/v1/blocks/{uuid}` | `{base, content}` → `{block}` or 409 |
+| `PATCH /app/v1/tasks/{uuid}` | `{expect_marker, marker?, priority?, scheduled?, deadline?}` → `{block}`. Only the marker is compared, not the whole content — otherwise ticking a task would often 409. The server rewrites the marker, `[#A]` and date lines and keeps properties, LOGBOOK and the rest. `null` removes a field. Repeating tasks → 422 |
+
+No deletes in v1.
+
+### Agents
+
+| Call | Does |
+| --- | --- |
+| `GET /app/v1/agents` | `{agents: [{id: "<runtime>/<name>", status, projects, last_note: {date, time, text}\|null, rhythm_minutes, health, lag_minutes, session_url}]}` |
+| `GET /app/v1/agents/{runtime}/{name}?days=7` | `{agent, notes: [{date, time, work, task?, text}]}` |
+
+- Registry: the agent pages, as `list_agents` reads them.
+- Work lines: journal blocks tagged with the agent's page (written by
+  `add_journal_note`).
+- **Rhythm is computed, never configured:** the median gap between an agent's
+  consecutive work lines over the last 14 days; fewer than 5 lines in 14 days
+  → `null`.
+- `health`: `ok` — less than 1.5 × rhythm since the last line; `late` — less
+  than 3 ×; `silent` — more; `unknown` — no rhythm. Display only; there are no
+  push notifications in v1.
+- `session_url`: a link that opens the agent's session. It will be written by
+  the tool that launches agent sessions (a `session::` property on the agent
+  page); format to be decided. `null` until then — the app hides the button.
+
+### Cards
+
+Cards are blocks tagged `#card` anywhere in the graph. Question = block text,
+answer = its children. A deck is a page; `deck=` takes a page name and also
+matches its namespace children (`deck=cards/lang` covers `cards/lang/words`).
+Cloze (`{{cloze …}}`) is not supported in v1.
+
+**A card's state lives only in Logseq**, in the six block properties Logseq's
+own review writes: `card-last-interval`, `card-repeats`, `card-ease-factor`,
+`card-next-schedule`, `card-last-reviewed`, `card-last-score`. The server and
+the app keep no card database. A review in the app looks to Logseq exactly
+like a review in Logseq, and the other way round.
+
+**The server computes the schedule with Logseq's own formula.** Logseq's API
+has no call to review a card, so the server ports `next-interval` (SM-5) from
+Logseq's `src/main/frontend/extensions/srs.cljs` one to one:
+- the same ease factor update and the same optimal-factor matrix — Logseq
+  keeps it per graph in `logseq/srs-of-matrix.edn`; the server reads it through
+  the Logseq API (`:file/content`);
+- the same `:srs/learning-fraction` and `:srs/initial-interval` settings from
+  `config.edn`;
+- the same output: interval in days with two decimals, times as UTC ISO-8601
+  with milliseconds, next schedule = review time + interval × 24 h.
+
+Porting traps, each pinned by a test against values Logseq itself wrote
+(same inputs → the same six properties):
+- the interval is computed from the matrix **after** this review's update; the
+  server applies the update in memory even though it never writes the file;
+- plain doubles in the same order of operations as the JS; rounding is
+  `Math.round` (half up), not Python's `round`;
+- **matrix lookup.** The code looks the matrix up with the unrounded ease
+  factor (e.g. 2.22 + 0.1 = 2.3200000000000003) while the stored keys are
+  rounded, which by the code should miss and fall back. Intervals written by
+  Logseq in a real graph, however, match a *hit* (an interval equal to
+  `M[2][2.32] × M[1][2.32]`, not the fallback `2.32 × 4`). Unexplained so far
+  (a different Logseq build or client is possible). The golden tests and one
+  controlled review with a recorded before-state decide: the server reproduces
+  what Logseq actually writes;
+- numbers are written the JS way: `4`, not `4.0`; `-1` on forgotten; the ease
+  factor is unchanged when the score is below 3;
+- the string `"nil"` (written by Logseq's card reset) reads as empty;
+- Logseq stores whole-number property values as numbers and fractional ones as
+  strings (`3`, `"2.24"`); read both.
+
+| Call | Does |
+| --- | --- |
+| `GET /app/v1/cards/decks` | `{decks: [{name, total, due, new}]}` — one entry per page that has cards; the app groups namespaces |
+| `GET /app/v1/cards/due?deck=&limit=` | `{cards: [Card]}` — due as in Logseq: new cards and cards whose `card-next-schedule` has passed, sorted by `card-next-schedule` with new cards (no schedule) first, as Logseq's code sorts |
+| `POST /app/v1/cards/{uuid}/review` | `{score: 1\|3\|5, reviewed_at, seen_last_reviewed}` → `{card}` |
+
+- **Three grades, as in Logseq:** 1 = forgotten, 3 = hard, 5 = remembered.
+- `reviewed_at` is when the button was pressed, sent by the app. The server
+  computes from it, not from arrival time, so reviews work offline: the app
+  prefetches due cards, queues the grades and sends them later with the same
+  result. A `reviewed_at` more than 5 minutes in the future → 400.
+- `seen_last_reviewed` is the card's `card-last-reviewed` as the app saw it
+  (`null` for a new card). A mismatch means the card was reviewed elsewhere
+  meanwhile (e.g. in Logseq while the phone was offline) → 409 with the
+  current card, and the queued review is dropped. Without this check the card
+  would be scored twice.
+- The queue is sent one write at a time, in `reviewed_at` order. The app does
+  not show a card again while a review of it is still queued: it cannot know
+  the next schedule, the server computes it.
+- Retries: if `card-last-reviewed` already equals `reviewed_at` → 200, no
+  write. **This check runs before the `seen_last_reviewed` check**, or every
+  retry of an applied review would get 409. Times are compared as instants,
+  not strings (Swift's default ISO-8601 has no milliseconds); the server
+  canonicalises to Logseq's `2026-01-02T03:04:05.678Z` form before writing.
+- One block write, under the global write lock, with read-back: the server
+  changes only the `card-*` lines and keeps the rest (as Logseq does). A card
+  that was never reviewed has no such lines yet; the server inserts them where
+  Logseq's `insert-properties` would — tested on multi-line blocks.
+- **Forgotten (1):** after scoring, Logseq's button also sets the next schedule
+  to tomorrow 00:00 local time. The server uses 00:00 of the day after
+  `reviewed_at`, in the server's time zone — not "tomorrow" from arrival time,
+  or a late replay would differ. A forgotten card is not repeated within the
+  current session.
+- **The matrix is read-only in v1.** Logseq keeps it in memory, saves it when
+  a review session ends and overwrites the whole file, so a server-side write
+  would just be lost. The cost: inside a Logseq session each answer nudges the
+  matrix (about ±3.5% per cell), while the server always starts from the file.
+  Intervals from the app may differ by a few percent from what Logseq would
+  give; the matrix learns only from reviews done in Logseq.
+- Open: whether the matrix's `:file/content` refreshes on the server's Logseq
+  after a review elsewhere and a sync. If not, the server reads the file from
+  disk (read-only).
+
+### Not in v1
+
+Deletes, push notifications (APNs), ETags and cursors, habits, chat.
+
+## 7. Implementation steps
+
+Each step is its own PR with tests:
+
+1. This contract.
+2. REST listener on its own port (`127.0.0.1`), device tokens and roles in
+   SQLite, `kvali devices`.
+3. Read endpoints.
+4. Writes: lock, read-back, blacklist on writes, idempotency.
+5. `kvali pair`, agents overview, cards.
