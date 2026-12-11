@@ -1,7 +1,7 @@
 # App API v1 (REST for the Kvali iOS app)
 
-**Status: design contract, partly implemented** (step 2 of §7: the listener,
-device tokens, `kvali devices` and `GET /meta`). It describes the REST layer
+**Status: design contract, partly implemented** (steps 2–3 of §7: the
+listener, device tokens, `kvali devices`, `GET /meta` and the read endpoints). It describes the REST layer
 next to the MCP endpoint so a native phone app (Kvali) can read and edit the
 graph. Implementation lands in small steps, each in its own PR; this file
 changes with them.
@@ -135,27 +135,30 @@ Every field is always present: empty is `null` or `[]`. Unlike the MCP output
 Block {
   uuid:       string
   content:    string            // raw, as in the file: marker, priority, properties, dates
-  text:       string            // for display: without marker, priority, properties, dates, LOGBOOK
+  text:       string            // for display: without marker, priority, properties, dates, LOGBOOK;
+                                //   ((uuid)) refs stay in it — render them from `resolved`
   marker:     "TODO"|"DOING"|"NOW"|"LATER"|"WAITING"|"DONE"|"CANCELED"|... | null
-  priority:   "A"|"B"|"C" | null
+  priority:   "A"|"B"|"C" | null  // right after the marker, or leading the block
   scheduled:  "YYYY-MM-DD" | null
   deadline:   "YYYY-MM-DD" | null
   repeats:    bool              // the date has a repeater (.+1w etc.)
   refs:       { pages: [string], tags: [string], blocks: [uuid] }
-  properties: { string: string | [string] }
-  redacted:   bool              // hidden by the blacklist: text = "<excluded block>", no children
+  properties: { string: string }  // the content's `key:: value` lines as written, without `id`;
+                                  //   `::` needs a space or line end after it; code fences ignored
+  redacted:   bool              // hidden by the blacklist: text = "<excluded block>",
+                                //   content = "", no refs, properties or children
   children:   [Block]
 }
 
 Page {
   name:        string           // as in Logseq, original case
   journal_day: "YYYY-MM-DD" | null
-  properties:  { ... }
-  blocks:      [Block]
+  properties:  { string: string }  // the page's first (properties-only) block;
+  blocks:      [Block]           //   that block itself is not in `blocks`
   resolved:    { uuid: { text, marker, page } }   // to render ((refs)); hidden ones are left out
 }
 
-Task = Block + { page: string, journal_day: "YYYY-MM-DD" | null }
+Task = Block + { page: string, journal_day: "YYYY-MM-DD" | null }   // no children
 
 Card {
   block:   Block                // question = text, answer = children
@@ -166,8 +169,13 @@ Card {
 }
 ```
 
-`scheduled`, `deadline` and `repeats` are new: `normalize.py` does not parse
-`SCHEDULED:`/`DEADLINE:` lines or strip them from `text` yet.
+`scheduled`, `deadline` and `repeats` are parsed by the App API only; the MCP
+output is unchanged.
+
+Every response that carries blocks also carries
+`resolved: { uuid: { text, marker, page } }` for their `((refs))`, followed
+`[read].resolve_depth` levels deep (a Page keeps its own). Hidden or missing
+refs are left out; the app shows a placeholder for them.
 
 ## 6. Endpoints
 
@@ -182,11 +190,18 @@ Card {
 
 | Call | Does |
 | --- | --- |
-| `GET /app/v1/today?date=` | `{date, journal: Page\|null, week_plan: [Task], now: [Task], cards_due: int}`; `week_plan` and `now` come from the configured `week_plan` and `now` queries |
-| `GET /app/v1/pages/{name}` | a whole page; URL-encoded name; `YYYY-MM-DD` means that day's journal |
-| `GET /app/v1/blocks/{uuid}` | `{block, page, path: [{uuid, text}]}` — the block with children and its path from the page |
-| `GET /app/v1/search?q=&limit=` | `{hits: [{block, page}]}` |
-| `GET /app/v1/tasks?marker=TODO,DOING&priority=&project=&area=work\|personal` | `{tasks: [Task]}` — all matches at once, filtered by project and work/personal area |
+| `GET /app/v1/today?date=` | `{date, journal: Page\|null, week_plan: [Task], now: [Task], cards_due: int, resolved}`; `date` defaults to the server's today. `week_plan` and `now` are the blocks with a marker from the configured `week_plan` and `now` queries (`[]` if a query is not configured). `cards_due` counts `#card` blocks due now by Logseq's own rule: never reviewed, an unparseable schedule, or a schedule already past |
+| `GET /app/v1/pages/{name}` | a whole Page; the name may contain `/` (namespaces) or be URL-encoded; `YYYY-MM-DD` means that day's journal (400 if not a real date) |
+| `GET /app/v1/blocks/{uuid}` | `{block, page, path: [{uuid, text}], resolved}` — the block with children; `path` runs from the top-level ancestor down to the parent |
+| `GET /app/v1/search?q=&limit=` | `{hits: [{block, page, journal_day}], resolved}` — `q` (2–200 chars) is plain text, matched case-insensitively against block content; newest journals first, then pages by name; `limit` 1–200, default 50; hits come without children |
+| `GET /app/v1/tasks?marker=TODO,DOING&priority=&project=&area=work\|personal` | `{tasks: [Task], resolved}` — all matches at once. Default markers: `TODO,DOING,NOW,LATER,WAITING`. `area=work`: the task, an ancestor or its page references the worklog namespace page (`[worklog].namespace`, default `_work`) or a page under it; `area=personal`: the rest. `project=<slug>`: the same test for `<namespace>/<slug>`. Sorted by priority, then the earliest of scheduled/deadline, then page |
+
+Blacklist on reads: a hidden page, or a block that is tainted (it, an ancestor
+or its page references a blacklisted page), answers **404** when asked for
+directly; inside a page such blocks are placeholders (`redacted: true`); in
+lists (tasks, hits, query results) they are left out. A Logseq error answer
+anywhere — including the blacklist's own queries — fails the call with 502
+rather than returning less.
 
 No ETags or cursors in v1: an ETag would only save bandwidth — every read
 still asks Logseq about each blacklisted page and each ref — and `find_tasks`
