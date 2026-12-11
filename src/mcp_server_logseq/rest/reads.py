@@ -294,6 +294,59 @@ class Reader:
         block = to_block(norm)
         return {"block": block, "page": page, "path": path, "resolved": await self.resolved([block])}
 
+    async def writable_block(self, uuid: str) -> tuple[dict, str]:
+        """(raw block, page name) if the app may see this block, else NotFound.
+
+        For writes: the block, its page and every ancestor are checked, as for
+        `block`, but strictly — an ancestor that cannot be read fails the call
+        instead of cutting the check short."""
+        if not is_uuid(uuid):
+            raise BadRequest("not a block uuid")
+        bl = await self.blacklist()
+        raw = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": False}])
+        if not isinstance(raw, dict) or not raw.get("uuid"):
+            raise NotFound()
+        page, _ = await self._page_of(raw)
+        if page is None or self._hidden(bl, normalize_block(raw), page):
+            raise NotFound()
+        page_id = raw.get("page", {}).get("id") if isinstance(raw.get("page"), dict) else None
+        parent = raw.get("parent", {}).get("id") if isinstance(raw.get("parent"), dict) else None
+        for _ in range(_PATH_MAX):
+            if not isinstance(parent, int) or parent == page_id:
+                return raw, page
+            up = await self.backend.call("logseq.Editor.getBlock", [parent, {"includeChildren": False}])
+            if not isinstance(up, dict) or not up.get("uuid"):
+                raise BackendError(502, "backend_error", "Logseq returned an incomplete block path")
+            if bl.is_block_excluded(normalize_block(up)):
+                raise NotFound()
+            parent = up.get("parent", {}).get("id") if isinstance(up.get("parent"), dict) else None
+        raise BackendError(502, "backend_error", "the block is nested too deep to check")
+
+    async def journal_name(self, day: datetime.date) -> Optional[str]:
+        """The journal page of `day`, or None; a failing lookup fails the call
+        (unlike `journal.journal_page`, a nil answer is not "no journal")."""
+        jd = int(day.strftime("%Y%m%d"))
+        dq = f"[:find ?name :where [?p :block/journal-day {jd}] [?p :block/original-name ?name]]"
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [dq]))
+        names = sorted(r[0] for r in rows if isinstance(r, list) and r and isinstance(r[0], str))
+        return names[0] if names else None
+
+    async def page_entity(self, name: str) -> dict:
+        """A visible page by name, or `YYYY-MM-DD` for that day's journal; else NotFound."""
+        bl = await self.blacklist()
+        wanted = (name or "").strip()
+        if not wanted or bl.is_page_excluded(wanted):
+            raise NotFound()
+        if ISO_DATE_RE.match(wanted):
+            journal = await self.journal_name(_parse_day(wanted))
+            if journal is None:
+                raise NotFound()
+            wanted = journal
+        entity = await self.backend.call("logseq.Editor.getPage", [wanted])
+        if not isinstance(entity, dict) or bl.is_page_excluded(_page_entity_name(entity) or wanted):
+            raise NotFound()
+        return entity
+
     # -- search ---------------------------------------------------------------
 
     async def search(self, query: str, limit: Optional[str]) -> dict:

@@ -81,3 +81,15 @@ def test_no_state_file_means_no_tokens_and_no_new_file(tmp_path, capsys, action)
     assert code == 1 and out == ""
     assert "no state file" in err and "--state-dir" in err
     assert not (tmp_path / "wrong").exists()
+
+
+def test_audit_lists_the_latest_writes(tmp_path, capsys) -> None:
+    store = DeviceStore(tmp_path)
+    assert run(capsys, "--state-dir", str(tmp_path), "audit")[1] == "no writes\n"
+    store.record_write("d1", "POST /journal", "u1", 201)
+    store.record_write("d1", "PATCH /tasks", None, 409)
+    code, out, _ = run(capsys, "--state-dir", str(tmp_path), "audit", "-n", "1")
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].split() == ["TIME", "DEVICE", "CALL", "BLOCK", "STATUS"]
+    assert len(lines) == 2 and "PATCH /tasks" in lines[1] and lines[1].rstrip().endswith("409")

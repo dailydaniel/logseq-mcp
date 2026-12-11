@@ -56,9 +56,14 @@ def iso_day(journal_day: Any) -> Optional[str]:
 def _lines(content: str) -> list[tuple[str, str]]:
     """Each line of a block with its kind: text, code (inside a fence, kept
     verbatim), drawer (LOGBOOK/PROPERTIES), property or date."""
+    return classify((content or "").splitlines())
+
+
+def classify(lines: list[str]) -> list[tuple[str, str]]:
+    """`_lines` for lines already split (the writes split on "\n" only)."""
     out: list[tuple[str, str]] = []
     in_fence = in_drawer = False
-    for line in (content or "").splitlines():
+    for line in lines:
         if _FENCE_RE.match(line) and not in_drawer:
             in_fence = not in_fence
             out.append((line, "code"))

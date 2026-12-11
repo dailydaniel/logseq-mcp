@@ -180,9 +180,12 @@ distinct secret from `LOGSEQ_API_TOKEN`:
 An optional second listener serves a REST API for a native phone app, with
 its own per-device tokens (an MCP token is not valid there, nor a device token
 on `/mcp`). Contract and roadmap: [`docs/app-api-v1.md`](docs/app-api-v1.md).
-So far: the listener, device tokens, `GET /app/v1/meta` and the read
-endpoints (`today`, `pages/{name}`, `blocks/{uuid}`, `search`, `tasks`), behind
-the same blacklist as the MCP tools.
+So far: the listener, device tokens, `GET /app/v1/meta`, the read endpoints
+(`today`, `pages/{name}`, `blocks/{uuid}`, `search`, `tasks`) and the owner's
+writes (`POST journal`, `POST blocks`, `PATCH blocks/{uuid}`, `PATCH tasks/{uuid}`),
+behind the same blacklist as the MCP tools. Writes from the app and from MCP
+tools share one lock, are read back before the answer, and are safe to retry;
+they add no journal lines (`kvali audit` lists them, without content).
 
 ```bash
 mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001
@@ -190,11 +193,12 @@ mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001
 kvali devices add "iPhone"    # prints the device token once
 kvali devices                 # list
 kvali devices revoke <id>     # the token stops working at once
+kvali audit                   # the latest writes from the app: device, call, block, status
 ```
 
 Env vars: `LOGSEQ_MCP_APP_PORT` (off when unset), `LOGSEQ_MCP_APP_HOST`
-(default `127.0.0.1`), `LOGSEQ_MCP_STATE_DIR` (devices live in
-`state.sqlite3` there; default `~/.local/state/logseq-mcp`). The server
+(default `127.0.0.1`), `LOGSEQ_MCP_STATE_DIR` (devices and the write audit live
+in `state.sqlite3` there; default `~/.local/state/logseq-mcp`). The server
 creates the state file on start; `kvali` uses the same variable and refuses to
 run where no state file exists, so it never mints tokens the server can't see.
 

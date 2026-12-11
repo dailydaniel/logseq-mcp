@@ -178,3 +178,39 @@ def test_sqlite_failures_surface_as_state_errors(store) -> None:
             store.add("iPhone")
     finally:
         os.chmod(store.path, 0o600)
+
+
+def test_a_state_file_from_step_2_gains_the_write_audit(tmp_path, clock) -> None:
+    """Schema 1 (devices only) is migrated in place: devices kept, audit added."""
+    path = tmp_path / "state.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL,"
+        " role TEXT NOT NULL CHECK (role IN ('owner')), token_sha256 TEXT NOT NULL UNIQUE,"
+        " created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO devices (id, name, platform, role, token_sha256, created_at)"
+        " VALUES ('d1', 'old phone', 'ios', 'owner', 'h', '2026-01-01T00:00:00Z')"
+    )
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+    store = DeviceStore(tmp_path, clock=clock)
+    assert [d.name for d in store.list()] == ["old phone"]
+    store.record_write("d1", "POST /journal", "u1", 201)
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+
+
+def test_the_write_audit_keeps_the_newest_first(store, clock) -> None:
+    store.record_write("d1", "POST /journal", "u1", 201)
+    clock.now += datetime.timedelta(seconds=5)
+    store.record_write("d1", "PATCH /tasks", None, 409)
+    store.record_write("d1", "PATCH /blocks", "u3", 200)
+    rows = store.recent_writes()
+    assert [(w.endpoint, w.block_uuid, w.status) for w in rows] == [
+        ("PATCH /blocks", "u3", 200), ("PATCH /tasks", None, 409), ("POST /journal", "u1", 201),
+    ]
+    assert rows[0].at == "2026-01-02T03:04:10Z"
+    assert len(store.recent_writes(1)) == 1

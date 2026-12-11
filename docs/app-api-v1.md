@@ -1,7 +1,8 @@
 # App API v1 (REST for the Kvali iOS app)
 
-**Status: design contract, partly implemented** (steps 2–3 of §7: the
-listener, device tokens, `kvali devices`, `GET /meta` and the read endpoints). It describes the REST layer
+**Status: design contract, partly implemented** (steps 2–4 of §7: the
+listener, device tokens, `kvali devices`, `GET /meta`, the read endpoints and
+the owner's writes). It describes the REST layer
 next to the MCP endpoint so a native phone app (Kvali) can read and edit the
 graph. Implementation lands in small steps, each in its own PR; this file
 changes with them.
@@ -71,7 +72,7 @@ setups. It prints the token once, alone on stdout.
   like any other edit. REST writes add **no** lines to the journal (the
   `[audit_log]` journal lines stay for agent writes only). The server keeps a
   technical audit in its own SQLite database: device, time, endpoint, block
-  uuid — no content.
+  uuid and HTTP status — no content. `kvali audit` lists it.
 - **Blacklist on writes.** Agents are fenced by their write namespace; the
   owner role has no such fence, so every REST write first checks the target
   block's page, the insertion point (`parent`, `under`) and blacklist
@@ -92,23 +93,36 @@ setups. It prints the token once, alone on stdout.
 - `Authorization: Bearer <device token>` on every call except `POST /pair`.
   The token is checked before routing: without one, every path answers 401,
   so a stranger cannot map the API.
-- **One write at a time.** A single lock covers all writes (REST and MCP); the
-  server reads the block back before answering 200. Rapid single writes on a
-  live graph have been seen to lose blocks, which is why writes already wait
-  and read back (`writes.py`). The app sends its queue one write at a time.
+- **One write at a time.** A single lock covers all writes (REST and the MCP
+  write tools), from the first check to the read-back. After writing, the
+  server waits for Logseq to settle (1.5 s), reads the block back through the
+  read filter and compares it with what it wrote; a write that did not land
+  answers `502 backend_error` and is safe to retry. Rapid single writes on a
+  live graph have been seen to lose blocks, which is why writes wait and read
+  back (`writes.py`). The app sends its queue one write at a time.
 - **Retries never duplicate.**
-  - New block: `client_id` *is* the future block's UUID. The server creates the
-    block with that uuid (`keepUUID`, `id::`, as `write_note` does). If a block
-    with that uuid already exists: same content → 200 with it; different →
-    422. A dropped connection between write and response can no longer create
-    a second block.
+  - New block: `client_id` *is* the future block's UUID (any UUID; the server
+    lowercases it — Swift's `uuidString` is upper case). The server creates
+    the block with that uuid (`customUUID`, written as `id::`) and answers
+    201. If a block with that uuid already exists: same content → 200 with it;
+    different → 422. A dropped connection between write and response can no
+    longer create a second block.
   - Edit: if the block already equals the requested content → 200, no write.
+    This check comes before the `base` and marker checks, or a retry of an
+    applied edit would get 409.
   - So an offline queue can create a block and edit it right away: the uuid is
     known in advance.
+- **"The same content"** (retries, `base`, the read-back) ignores what Logseq
+  manages itself: hidden properties (`id::`, `collapsed::` and the rest of
+  Logseq's hidden built-ins, which `updateBlock` keeps whatever the new text
+  says) and the `:LOGBOOK:` drawer (time tracking adds CLOCK lines when a
+  marker changes). Property and date lines compare as sets: on save Logseq
+  moves them (`id::` up, `SCHEDULED` below the properties). Text lines are
+  compared in order, without trailing spaces.
 - **Editing an existing block** takes `base`: the raw block content (`content`,
-  not `text`) as the app last saw it, compared byte for byte. Mismatch → 409
-  with the current block. (Logseq may append `id::` on its own — pinned down by
-  a test.)
+  not `text`) as the app last saw it, compared as above — so an `id::` Logseq
+  appended meanwhile (someone linked the block) is not a conflict. Mismatch →
+  409 with the current block.
 - **Errors:** `{"error": {"code": "...", "message": "...", "current": {...}?}}`
 
 | HTTP | `code` | When |
@@ -211,10 +225,24 @@ already fetches everything and filters afterwards.
 
 | Call | Body → response |
 | --- | --- |
-| `POST /app/v1/journal` | `{client_id, date, time, text, under?}` → `{block}`. The app always sends date and time, so a note taken offline at 23:59 lands on its own day. Missing journal page → the server creates it and checks `journal-day`. `under` must be a block in that same journal. A task marker is allowed: the owner is writing |
-| `POST /app/v1/blocks` | `{client_id, content, parent? \| page?}` → `{block}`. Appended as the last child of `parent` or at the end of `page` |
-| `PATCH /app/v1/blocks/{uuid}` | `{base, content}` → `{block}` or 409 |
-| `PATCH /app/v1/tasks/{uuid}` | `{expect_marker, marker?, priority?, scheduled?, deadline?}` → `{block}`. Only the marker is compared, not the whole content — otherwise ticking a task would often 409. The server rewrites the marker, `[#A]` and date lines and keeps properties, LOGBOOK and the rest. `null` removes a field. Repeating tasks → 422 |
+| `POST /app/v1/journal` | `{client_id, date, time, text, under?}` → 201 / 200. The app always sends date and time, so a note taken offline at 23:59 lands on its own day. The block is `HH:MM text`, as the owner writes timed notes; a text that starts with a task marker is written as is (`TODO buy milk` — Logseq reads a marker only at the very start). Missing journal page → the server creates it and checks `journal-day`. `under` must be a block in that same journal (400 if it is elsewhere); the note becomes its last child |
+| `POST /app/v1/blocks` | `{client_id, content, parent? \| page?}` → 201 / 200. Exactly one of `parent` and `page`. Appended as the last child of `parent` or at the end of `page`. The page must exist (`YYYY-MM-DD` = that day's journal); only `/journal` creates pages |
+| `PATCH /app/v1/blocks/{uuid}` | `{base, content}` → 200 or 409. The `:LOGBOOK:` drawer is Logseq's: whatever the request carries, the block keeps its current one |
+| `PATCH /app/v1/tasks/{uuid}` | `{expect_marker, marker?, priority?, scheduled?, deadline?}` → 200, 409 or 422. Only the marker is compared, not the whole content — otherwise ticking a task would often 409; `expect_marker: null` means "no marker". At least one field to change. The server rewrites the marker, `[#A]` and date lines and keeps properties, LOGBOOK and the rest; dates go under the title and its properties, where Logseq keeps them, and keep the old stamp's time of day. `null` removes a field. Repeating tasks → 422 `unsupported`, whatever the change |
+
+Every write answers with the block as `GET /app/v1/blocks/{uuid}` does:
+`{block, page, path, resolved}` — 201 for a new block, 200 for a retry or an
+edit. Bodies are checked strictly: an unknown or missing field, a wrong type,
+a body over 256 KB or a text over 64 K characters is a 400. An `id::` line in
+a text must name the block itself.
+
+Blacklist on writes: the target block, its page and every ancestor; the
+insertion point (`parent`, `under`, `page`); and the new text itself — a text
+that would reference a hidden page (a link, a tag or a property value) would
+hide its own block from the app, so it is refused. All of these answer 404 and
+write nothing. If Logseq hides the block by the time it is read back (an edit
+on the desktop meanwhile), the block stays written and the answer is 404, as a
+read would be.
 
 No deletes in v1.
 

@@ -29,6 +29,7 @@ from .config import AppConfig, CompiledQuery
 from .guide import render_guide
 from .journal import ISO_DATE_RE, journal_page
 from .normalize import normalize_block
+from .writelock import write_lock
 
 # ---------------------------------------------------------------------------
 # Runtime state (set by __init__.main before the server runs)
@@ -92,6 +93,18 @@ def tool(*args: Any, **kwargs: Any) -> Callable:
         return fn
 
     return decorate
+
+
+def locked(fn: Callable) -> Callable:
+    """Run a write tool under the global write lock (shared with the App API),
+    so an agent's write and a phone's write never overlap. Signature unchanged."""
+
+    @functools.wraps(fn)
+    async def run(*a: Any, **kw: Any) -> Any:
+        async with write_lock():
+            return await fn(*a, **kw)
+
+    return run
 
 
 def get_client() -> LogseqClient:
@@ -485,6 +498,7 @@ async def read_block(
 
 
 @tool()
+@locked
 async def write_note(
     subpath: Annotated[str, Field(description="Page path within the agent namespace")],
     content: Annotated[Optional[str], Field(description="Block content to add (markdown)")] = None,
@@ -502,6 +516,7 @@ async def write_note(
 
 
 @tool()
+@locked
 async def create_task(
     title: Annotated[str, Field(description="Task text")],
     agent: Annotated[str, Field(description="Executor agent name, e.g. 'hermes' -> link [[<prefix>/hermes]]")],
@@ -526,6 +541,7 @@ async def create_task(
 
 
 @tool()
+@locked
 async def set_page_properties(
     subpath: Annotated[str, Field(description="Page path within the agent namespace")],
     properties: Annotated[dict, Field(description="Properties to set; value null removes one")],
@@ -537,6 +553,7 @@ async def set_page_properties(
 
 
 @tool()
+@locked
 async def edit_block(
     uuid: Annotated[str, Field(description="Block UUID — read it first (read_block/read_page)")],
     old_content: Annotated[str, Field(description="The block's EXACT current full content; the edit is rejected unless it matches")],
@@ -554,6 +571,7 @@ async def edit_block(
 
 
 @tool()
+@locked
 async def edit_blocks(
     edits: Annotated[list[dict], Field(description="List of {uuid, old_content, new_content}, each exactly as edit_block takes them")],
 ) -> dict:
@@ -571,6 +589,7 @@ async def edit_blocks(
 
 
 @tool()
+@locked
 async def set_task_status(
     uuid: Annotated[str, Field(description="Task block UUID")],
     status: Annotated[str, Field(description="New marker, e.g. TODO/DOING/DONE")],
@@ -582,6 +601,7 @@ async def set_task_status(
 
 
 @tool()
+@locked
 async def add_journal_tasks(
     parent: Annotated[str, Field(description="UUID of the journal block to add under: a category header (#_study, #_work/dynamo) or a ((ref)) to a bigger task in the weekly plan")],
     tasks: Annotated[list, Field(description="Tasks in order: each a title string or {title, priority?: A|B|C, page?: page name} -> `TODO [#P] [[page]] title`")],
@@ -634,6 +654,7 @@ async def list_agents() -> dict:
 
 
 @tool()
+@locked
 async def add_journal_note(
     text: Annotated[str, Field(description="What you did, one line, no task marker — the server prefixes the time")],
     work: Annotated[str, Field(description="Project to file the note under; must be one from list_work_projects")],

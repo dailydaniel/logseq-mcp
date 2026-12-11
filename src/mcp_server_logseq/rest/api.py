@@ -3,14 +3,20 @@
 Every request needs `Authorization: Bearer <device token>`; the only exception
 will be `POST /app/v1/pair` (it arrives with pairing). Checking the token before
 routing means an unauthenticated caller learns nothing, not even which paths
-exist. Errors are always `{"error": {"code", "message"}}`.
+exist. Errors are always `{"error": {"code", "message"}}` (a 409 adds `current`).
+
+Writes (rest/writes.py) are validated here, strictly: unknown or missing fields
+are a 400. Each write is noted in the technical audit (device, time, call,
+block uuid, status — never content).
 """
 
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import os
+import re
 import time
 import zoneinfo
 from importlib import metadata
@@ -27,13 +33,20 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
 from .backend import Backend, BackendError
-from .devices import Device, DeviceStore
-from .reads import BadRequest, NotFound, Reader
+from .blocks import _PROP_RE, is_uuid
+from .devices import Device, DeviceStore, StateError
+from ..normalize import MARKERS
+from .reads import BadRequest, NotFound, Reader, _parse_day
+from .writes import Conflict, Unprocessable, Writer
 
 API_VERSION = 1
 PREFIX = "/app/v1"
 # Paths reachable without a device token. Empty until pairing lands.
 PUBLIC_PATHS: frozenset[str] = frozenset()
+# Writes: a request body, and a block's text, are capped.
+BODY_MAX = 256 * 1024
+CONTENT_MAX = 64 * 1024
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 log = logging.getLogger(__name__)
 
@@ -176,6 +189,208 @@ async def tasks(request: Request) -> JSONResponse:
     )
 
 
+# -- writes -------------------------------------------------------------------
+
+
+def _default_writer() -> Writer:
+    from .. import server
+
+    return Writer(Backend(server.get_client()), server._cfg())
+
+
+async def _body(request: Request) -> dict:
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        raise BadRequest("bad Content-Length") from None
+    if declared > BODY_MAX:
+        raise BadRequest(f"body is larger than {BODY_MAX} bytes")
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > BODY_MAX:
+            raise BadRequest(f"body is larger than {BODY_MAX} bytes")
+    try:
+        data = json.loads(raw or b"null")
+    except ValueError:
+        raise BadRequest("body must be JSON") from None
+    if not isinstance(data, dict):
+        raise BadRequest("body must be a JSON object")
+    return data
+
+
+def _fields(data: dict, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
+    unknown = sorted(set(data) - set(required) - set(optional))
+    if unknown:
+        raise BadRequest(f"unknown field(s): {', '.join(unknown)}")
+    missing = [k for k in required if k not in data]
+    if missing:
+        raise BadRequest(f"missing field(s): {', '.join(missing)}")
+
+
+def _uuid(value, field: str) -> str:
+    if not isinstance(value, str) or not is_uuid(value.strip()):
+        raise BadRequest(f"{field} must be a UUID")
+    return value.strip().lower()  # Swift's uuidString is upper case; Logseq's are lower
+
+
+def _text(value, field: str, ids: Optional[str] = None) -> str:
+    """A block's text: a non-blank string, capped. An `id::` line in it must
+    name the block itself (`ids`): Logseq keys blocks on it."""
+    if not isinstance(value, str) or not value.strip():
+        raise BadRequest(f"{field} must be a non-empty string")
+    if len(value) > CONTENT_MAX:
+        raise BadRequest(f"{field} is longer than {CONTENT_MAX} characters")
+    for line in value.split("\n"):
+        m = _PROP_RE.match(line)
+        if m and m.group(1).lower() == "id" and (m.group(2) or "").strip().lower() != ids:
+            raise BadRequest(f"{field} has an id:: line for another block")
+    return value
+
+
+def _day(value, field: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BadRequest(f"{field} must be YYYY-MM-DD or null")
+    return _parse_day(value).isoformat()
+
+
+def _choice(value, field: str, allowed: tuple[str, ...]) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in allowed:
+        raise BadRequest(f"{field} must be one of {', '.join(allowed)} or null")
+    return value
+
+
+def _writer(request: Request) -> Writer:
+    return request.app.state.writer_factory()
+
+
+def _status_of(exc: BaseException) -> int:
+    if isinstance(exc, BackendError):
+        return exc.status
+    for kind, status in ((NotFound, 404), (BadRequest, 400), (Conflict, 409), (Unprocessable, 422)):
+        if isinstance(exc, kind):
+            return status
+    return 500
+
+
+async def _audited(request: Request, endpoint: str, block: Callable[[], object], run) -> JSONResponse:
+    """Run a write and note it in the technical audit, however it ends.
+    `block()` names the block uuid, once the body is read (None if invalid)."""
+    status = 500
+    try:
+        status, body = await run()
+        return JSONResponse(body, status_code=status)
+    except Exception as exc:
+        status = _status_of(exc)
+        raise
+    finally:
+        named = block()
+        uuid = named.strip().lower() if isinstance(named, str) and is_uuid(named.strip()) else None
+        try:
+            await run_in_threadpool(
+                request.app.state.store.record_write,
+                current_device(request).id, endpoint, uuid, status,
+            )
+        except StateError:  # the write itself is done; a lost audit line must not undo that
+            log.warning("App API: could not record %s in the audit", endpoint, exc_info=True)
+
+
+async def post_journal(request: Request) -> JSONResponse:
+    data: dict = {}
+
+    async def run():
+        data.update(await _body(request))
+        _fields(data, ("client_id", "date", "time", "text"), ("under",))
+        client_id = _uuid(data["client_id"], "client_id")
+        if not isinstance(data["time"], str) or not _TIME_RE.match(data["time"]):
+            raise BadRequest("time must be HH:MM")
+        if not isinstance(data["date"], str):
+            raise BadRequest("date must be YYYY-MM-DD")
+        day = _parse_day(data["date"])
+        text = _text(data["text"], "text", client_id)
+        under = data.get("under")
+        under = None if under is None else _uuid(under, "under")
+        return await _writer(request).journal(client_id, day, data["time"], text, under)
+
+    return await _audited(request, "POST /journal", lambda: data.get("client_id"), run)
+
+
+async def post_block(request: Request) -> JSONResponse:
+    data: dict = {}
+
+    async def run():
+        data.update(await _body(request))
+        _fields(data, ("client_id", "content"), ("parent", "page"))
+        client_id = _uuid(data["client_id"], "client_id")
+        content = _text(data["content"], "content", client_id)
+        parent, page = data.get("parent"), data.get("page")
+        if (parent is None) == (page is None):
+            raise BadRequest("give exactly one of parent or page")
+        if parent is not None:
+            parent = _uuid(parent, "parent")
+        elif not isinstance(page, str) or not page.strip():
+            raise BadRequest("page must be a page name")
+        return await _writer(request).create(client_id, content, parent, page)
+
+    return await _audited(request, "POST /blocks", lambda: data.get("client_id"), run)
+
+
+async def patch_block(request: Request) -> JSONResponse:
+    path_uuid = request.path_params["uuid"]
+
+    async def run():
+        uuid = _uuid(path_uuid, "the block uuid")
+        data = await _body(request)
+        _fields(data, ("base", "content"))
+        if not isinstance(data["base"], str):
+            raise BadRequest("base must be the block's content as last read")
+        content = _text(data["content"], "content", uuid)
+        return await _writer(request).edit(uuid, data["base"], content)
+
+    return await _audited(request, "PATCH /blocks", lambda: path_uuid, run)
+
+
+_TASK_FIELDS = ("marker", "priority", "scheduled", "deadline")
+
+
+async def patch_task(request: Request) -> JSONResponse:
+    path_uuid = request.path_params["uuid"]
+
+    async def run():
+        uuid = _uuid(path_uuid, "the task uuid")
+        data = await _body(request)
+        _fields(data, ("expect_marker",), _TASK_FIELDS)
+        if not any(k in data for k in _TASK_FIELDS):
+            raise BadRequest(f"nothing to change: give one of {', '.join(_TASK_FIELDS)}")
+        expect = _choice(data["expect_marker"], "expect_marker", MARKERS)
+        changes: dict = {}
+        if "marker" in data:
+            changes["marker"] = _choice(data["marker"], "marker", MARKERS)
+        if "priority" in data:
+            changes["priority"] = _choice(data["priority"], "priority", ("A", "B", "C"))
+        for key in ("scheduled", "deadline"):
+            if key in data:
+                changes[key] = _day(data[key], key)
+        return await _writer(request).task(uuid, expect, changes)
+
+    return await _audited(request, "PATCH /tasks", lambda: path_uuid, run)
+
+
+async def _conflict(request: Request, exc: Conflict) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"code": "conflict", "message": exc.message, "current": exc.current}},
+        status_code=409,
+    )
+
+
+async def _unprocessable(request: Request, exc: Unprocessable) -> JSONResponse:
+    return error(422, exc.code, exc.message)
+
+
 async def _not_found(request: Request, exc: NotFound) -> JSONResponse:
     return error(404, "not_found", "no such page or block")
 
@@ -202,7 +417,9 @@ async def _server_error(request: Request, exc: Exception) -> JSONResponse:
 
 
 def build_app(
-    store: DeviceStore, reader_factory: Optional[Callable[[], Reader]] = None
+    store: DeviceStore,
+    reader_factory: Optional[Callable[[], Reader]] = None,
+    writer_factory: Optional[Callable[[], Writer]] = None,
 ) -> Starlette:
     app = Starlette(
         routes=[
@@ -210,11 +427,17 @@ def build_app(
             Route(f"{PREFIX}/today", today, methods=["GET"]),
             Route(f"{PREFIX}/pages/{{name:path}}", page, methods=["GET"]),
             Route(f"{PREFIX}/blocks/{{uuid}}", block, methods=["GET"]),
+            Route(f"{PREFIX}/blocks/{{uuid}}", patch_block, methods=["PATCH"]),
+            Route(f"{PREFIX}/blocks", post_block, methods=["POST"]),
+            Route(f"{PREFIX}/journal", post_journal, methods=["POST"]),
             Route(f"{PREFIX}/search", search, methods=["GET"]),
             Route(f"{PREFIX}/tasks", tasks, methods=["GET"]),
+            Route(f"{PREFIX}/tasks/{{uuid}}", patch_task, methods=["PATCH"]),
         ],
         exception_handlers={
             HTTPException: _http_error,
+            Conflict: _conflict,
+            Unprocessable: _unprocessable,
             NotFound: _not_found,
             BadRequest: _bad_request,
             BackendError: _backend_error,
@@ -222,5 +445,7 @@ def build_app(
         },
     )
     app.state.reader_factory = reader_factory or _default_reader
+    app.state.writer_factory = writer_factory or _default_writer
+    app.state.store = store
     app.add_middleware(DeviceAuthMiddleware, store=store)
     return app

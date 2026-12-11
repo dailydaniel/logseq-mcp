@@ -1,4 +1,5 @@
-"""Device tokens and roles for the App API, kept in a SQLite state file.
+"""Device tokens and roles for the App API, and the technical audit of its
+writes, kept in a SQLite state file.
 
 One token per device. The file stores only the token's SHA-256, never the token
 itself, plus id, name, platform, role, created, last seen and revoked. A token
@@ -55,8 +56,32 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    (
+        # The technical audit of App API writes (contract §3): who, when, which
+        # call, which block, how it ended. Never the content.
+        """
+        CREATE TABLE writes (
+            id         INTEGER PRIMARY KEY,
+            at         TEXT NOT NULL,
+            device_id  TEXT NOT NULL,
+            endpoint   TEXT NOT NULL,
+            block_uuid TEXT,
+            status     INTEGER NOT NULL
+        )
+        """,
+        "CREATE INDEX writes_at ON writes (at)",
+    ),
 )
 SCHEMA_VERSION = len(_MIGRATIONS)
+
+
+@dataclass(frozen=True)
+class WriteRecord:
+    at: str
+    device_id: str
+    endpoint: str
+    block_uuid: Optional[str]
+    status: int
 
 
 class StateError(Exception):
@@ -299,3 +324,28 @@ class DeviceStore:
                 (_stamp(self._clock()), device_id),
             )
         return self.get(device_id)
+
+    # -- write audit --------------------------------------------------------
+
+    @_state_errors
+    def record_write(
+        self, device_id: str, endpoint: str, block_uuid: Optional[str], status: int
+    ) -> None:
+        """Note one App API write: device, time, call, block uuid, HTTP status."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO writes (at, device_id, endpoint, block_uuid, status)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (_stamp(self._clock()), device_id, endpoint, block_uuid, status),
+            )
+
+    @_state_errors
+    def recent_writes(self, limit: int = 50) -> list[WriteRecord]:
+        """The latest audited writes, newest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT at, device_id, endpoint, block_uuid, status FROM writes"
+                " ORDER BY at DESC, id DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+        return [WriteRecord(*r) for r in rows]
