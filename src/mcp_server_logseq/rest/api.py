@@ -15,7 +15,7 @@ import time
 import zoneinfo
 from importlib import metadata
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -26,7 +26,9 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
+from .backend import Backend, BackendError
 from .devices import Device, DeviceStore
+from .reads import BadRequest, NotFound, Reader
 
 API_VERSION = 1
 PREFIX = "/app/v1"
@@ -139,6 +141,53 @@ async def meta(request: Request) -> JSONResponse:
     )
 
 
+def _default_reader() -> Reader:
+    """A Reader on the running server's Logseq client and config."""
+    from .. import server
+
+    return Reader(Backend(server.get_client()), server._cfg())
+
+
+def _reader(request: Request) -> Reader:
+    return request.app.state.reader_factory()
+
+
+async def today(request: Request) -> JSONResponse:
+    return JSONResponse(await _reader(request).today(request.query_params.get("date")))
+
+
+async def page(request: Request) -> JSONResponse:
+    return JSONResponse(await _reader(request).page(request.path_params["name"]))
+
+
+async def block(request: Request) -> JSONResponse:
+    return JSONResponse(await _reader(request).block(request.path_params["uuid"]))
+
+
+async def search(request: Request) -> JSONResponse:
+    params = request.query_params
+    return JSONResponse(await _reader(request).search(params.get("q", ""), params.get("limit")))
+
+
+async def tasks(request: Request) -> JSONResponse:
+    p = request.query_params
+    return JSONResponse(
+        await _reader(request).tasks(p.get("marker"), p.get("priority"), p.get("project"), p.get("area"))
+    )
+
+
+async def _not_found(request: Request, exc: NotFound) -> JSONResponse:
+    return error(404, "not_found", "no such page or block")
+
+
+async def _bad_request(request: Request, exc: BadRequest) -> JSONResponse:
+    return error(400, "bad_request", str(exc) or "bad request")
+
+
+async def _backend_error(request: Request, exc: BackendError) -> JSONResponse:
+    return error(exc.status, exc.code, exc.message)
+
+
 async def _http_error(request: Request, exc: HTTPException) -> JSONResponse:
     if exc.status_code == 404:
         return error(404, "not_found", "no such endpoint")
@@ -152,10 +201,26 @@ async def _server_error(request: Request, exc: Exception) -> JSONResponse:
     return error(500, "internal_error", "internal server error")
 
 
-def build_app(store: DeviceStore) -> Starlette:
+def build_app(
+    store: DeviceStore, reader_factory: Optional[Callable[[], Reader]] = None
+) -> Starlette:
     app = Starlette(
-        routes=[Route(f"{PREFIX}/meta", meta, methods=["GET"])],
-        exception_handlers={HTTPException: _http_error, Exception: _server_error},
+        routes=[
+            Route(f"{PREFIX}/meta", meta, methods=["GET"]),
+            Route(f"{PREFIX}/today", today, methods=["GET"]),
+            Route(f"{PREFIX}/pages/{{name:path}}", page, methods=["GET"]),
+            Route(f"{PREFIX}/blocks/{{uuid}}", block, methods=["GET"]),
+            Route(f"{PREFIX}/search", search, methods=["GET"]),
+            Route(f"{PREFIX}/tasks", tasks, methods=["GET"]),
+        ],
+        exception_handlers={
+            HTTPException: _http_error,
+            NotFound: _not_found,
+            BadRequest: _bad_request,
+            BackendError: _backend_error,
+            Exception: _server_error,
+        },
     )
+    app.state.reader_factory = reader_factory or _default_reader
     app.add_middleware(DeviceAuthMiddleware, store=store)
     return app

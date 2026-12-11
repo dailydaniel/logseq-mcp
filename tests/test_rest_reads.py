@@ -1,0 +1,311 @@
+"""App API reads over a fake Logseq: shapes, blacklist, filters, errors."""
+
+from __future__ import annotations
+
+import datetime
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from mcp_server_logseq.client import LogseqError
+from mcp_server_logseq.config import CompiledQuery, load_config
+from mcp_server_logseq.rest import DeviceStore, build_app
+from mcp_server_logseq.rest.backend import Backend
+from mcp_server_logseq.rest.reads import Reader
+
+from rest_fake import sample_graph, uid
+
+NOW = datetime.datetime(2026, 1, 2, 12, 0, tzinfo=datetime.timezone.utc)
+BLOCK_KEYS = {"uuid", "content", "text", "marker", "priority", "scheduled", "deadline",
+              "repeats", "refs", "properties", "redacted", "children"}
+
+
+def _query(name: str, marker: str) -> CompiledQuery:
+    return CompiledQuery(
+        name=name, description="", kind="datalog",
+        query=f"[:find (pull ?b [*]) :where [?b :block/marker ?m] ;fake-marker {marker}]",
+        rules=None, inputs=[], register_as_tool=True, resolve_block_refs=None,
+    )
+
+
+@pytest.fixture
+def graph():
+    return sample_graph()
+
+
+@pytest.fixture
+def config():
+    cfg = load_config(None)
+    cfg.blacklist.pages = ["secret"]
+    cfg.queries = {"now": _query("now", "NOW"), "week_plan": _query("week_plan", "PLAN")}
+    return cfg
+
+
+@pytest.fixture
+def api(tmp_path, graph, config):
+    store = DeviceStore(tmp_path)
+    _, token = store.add("iPhone")
+    app = build_app(store, reader_factory=lambda: Reader(Backend(graph), config, now=lambda: NOW))
+    client = TestClient(app, raise_server_exceptions=False)
+    client.headers["Authorization"] = f"Bearer {token}"
+    return client
+
+
+def get(api, path: str, **params):
+    r = api.get(path, params=params)
+    return r.status_code, r.json()
+
+
+def walk(blocks):
+    for b in blocks:
+        yield b
+        yield from walk(b["children"])
+
+
+# -- pages ---------------------------------------------------------------------
+
+
+def test_a_page_comes_as_stable_typed_blocks(api) -> None:
+    status, page = get(api, "/app/v1/pages/Projects")
+    assert status == 200
+    assert set(page) == {"name", "journal_day", "properties", "blocks", "resolved"}
+    assert page["name"] == "Projects" and page["journal_day"] is None
+    first = page["blocks"][0]
+    assert set(first) == BLOCK_KEYS
+    assert first == {
+        "uuid": uid(1),
+        "content": "TODO [#A] Write report\nSCHEDULED: <2026-01-05 Mon .+1w>",
+        "text": "Write report",
+        "marker": "TODO", "priority": "A",
+        "scheduled": "2026-01-05", "deadline": None, "repeats": True,
+        "refs": {"pages": [], "tags": [], "blocks": []},
+        "properties": {}, "redacted": False, "children": [],
+    }
+
+
+def test_page_properties_come_from_the_pre_block_which_is_not_a_block(api) -> None:
+    _, page = get(api, "/app/v1/pages/Notes")
+    assert page["properties"] == {"type": "note", "tags": "demo"}
+    assert uid(20) not in [b["uuid"] for b in page["blocks"]]
+    card = page["blocks"][0]
+    assert card["text"] == "What is 2+2? #card"
+    assert card["properties"] == {
+        "card-repeats": "1", "card-next-schedule": "2025-12-01T00:00:00.000Z",
+    }
+    assert card["refs"]["tags"] == ["card"]
+
+
+def test_a_date_reads_that_days_journal(api) -> None:
+    status, page = get(api, "/app/v1/pages/2026-01-02")
+    assert status == 200
+    assert page["name"] == "Jan 2nd, 2026" and page["journal_day"] == "2026-01-02"
+    assert get(api, "/app/v1/pages/2026-01-09")[0] == 404
+    status, body = get(api, "/app/v1/pages/2026-02-30")
+    assert status == 400 and body["error"]["code"] == "bad_request"
+
+
+def test_namespaced_pages_work_with_a_slash_or_an_encoded_slash(api) -> None:
+    assert get(api, "/app/v1/pages/_work/acme")[1]["name"] == "_work/acme"
+    assert get(api, "/app/v1/pages/_work%2Facme")[1]["name"] == "_work/acme"
+
+
+def test_a_block_mentioning_a_hidden_page_is_a_placeholder_with_no_content(api) -> None:
+    _, page = get(api, "/app/v1/pages/2026-01-02")
+    hidden = next(b for b in page["blocks"] if b["uuid"] == uid(13))
+    assert hidden["redacted"] is True
+    assert hidden["content"] == "" and hidden["text"] == "<excluded block>"
+    assert hidden["children"] == []
+    assert set(hidden) == BLOCK_KEYS
+    texts = " ".join(b["content"] + b["text"] for b in walk(page["blocks"]))
+    assert "secret" not in texts.replace(f"(({uid(30)}))", "") and "hidden" not in texts
+
+
+def test_resolved_renders_refs_but_leaves_out_hidden_and_missing_ones(api) -> None:
+    _, page = get(api, "/app/v1/pages/2026-01-02")
+    assert page["resolved"] == {
+        uid(1): {"text": "Write report", "marker": "TODO", "page": "Projects"},
+    }
+
+
+@pytest.mark.parametrize("name", ["secret", "Secret", "secret/sub", "No such page", " "])
+def test_hidden_and_missing_pages_are_404(api, name) -> None:
+    status, body = get(api, f"/app/v1/pages/{name}")
+    assert status == 404
+    assert body == {"error": {"code": "not_found", "message": "no such page or block"}}
+
+
+# -- blocks --------------------------------------------------------------------
+
+
+def test_a_block_comes_with_its_page_and_path(api) -> None:
+    status, body = get(api, f"/app/v1/blocks/{uid(11)}")
+    assert status == 200
+    assert body["page"] == "Jan 2nd, 2026"
+    assert body["path"] == [{"uuid": uid(10), "text": "#_work/acme"}]
+    assert body["block"]["text"] == "Fix the bug" and body["block"]["deadline"] == "2026-01-03"
+    assert body["resolved"] == {}
+
+
+def test_a_top_level_block_has_an_empty_path_and_keeps_its_children(api) -> None:
+    _, body = get(api, f"/app/v1/blocks/{uid(10)}")
+    assert body["path"] == []
+    assert [c["uuid"] for c in body["block"]["children"]] == [uid(11)]
+
+
+@pytest.mark.parametrize("n", [13, 14, 30, 77])
+def test_hidden_tainted_and_missing_blocks_are_404(api, n) -> None:
+    assert get(api, f"/app/v1/blocks/{uid(n)}")[0] == 404
+
+
+def test_a_malformed_uuid_is_400(api) -> None:
+    assert get(api, "/app/v1/blocks/not-a-uuid")[0] == 400
+
+
+# -- search --------------------------------------------------------------------
+
+
+def test_search_finds_blocks_case_insensitively(api) -> None:
+    status, body = get(api, "/app/v1/search", q="MILK")
+    assert status == 200
+    assert [(h["block"]["uuid"], h["page"], h["journal_day"]) for h in body["hits"]] == [
+        (uid(12), "Jan 2nd, 2026", "2026-01-02"),
+    ]
+    assert body["hits"][0]["block"]["children"] == []
+
+
+def test_search_never_returns_hidden_blocks(api) -> None:
+    assert get(api, "/app/v1/search", q="secret")[1]["hits"] == []
+    assert get(api, "/app/v1/search", q="hidden block")[1]["hits"] == []
+
+
+def test_search_treats_the_query_as_text_not_a_regex(api) -> None:
+    assert get(api, "/app/v1/search", q="2+2?")[1]["hits"][0]["block"]["uuid"] == uid(21)
+
+
+def test_search_puts_newest_journals_first_and_respects_limit(api) -> None:
+    hits = get(api, "/app/v1/search", q="TODO")[1]["hits"]
+    assert hits[0]["journal_day"] == "2026-01-02"
+    assert [h["journal_day"] for h in hits][-1] is None
+    assert len(get(api, "/app/v1/search", q="TODO", limit="1")[1]["hits"]) == 1
+
+
+@pytest.mark.parametrize("params", [{}, {"q": " "}, {"q": "x" * 201}, {"q": "a", "limit": "0"},
+                                    {"q": "a", "limit": "201"}, {"q": "a", "limit": "ten"}])
+def test_bad_search_parameters_are_400(api, params) -> None:
+    assert get(api, "/app/v1/search", **params)[0] == 400
+
+
+# -- tasks ---------------------------------------------------------------------
+
+
+def ids(body) -> list[str]:
+    return [t["uuid"] for t in body["tasks"]]
+
+
+def test_open_tasks_by_default_sorted_by_priority_then_date(api) -> None:
+    status, body = get(api, "/app/v1/tasks")
+    assert status == 200
+    assert ids(body) == [uid(1), uid(12), uid(11), uid(16)]
+    fix = body["tasks"][2]
+    assert fix["page"] == "Jan 2nd, 2026" and fix["journal_day"] == "2026-01-02"
+    assert fix["children"] == []
+    assert set(fix) == BLOCK_KEYS | {"page", "journal_day"}
+
+
+def test_tasks_filter_by_area_and_project(api) -> None:
+    assert ids(get(api, "/app/v1/tasks", area="work")[1]) == [uid(11)]
+    assert ids(get(api, "/app/v1/tasks", area="personal")[1]) == [uid(1), uid(12), uid(16)]
+    assert ids(get(api, "/app/v1/tasks", project="acme")[1]) == [uid(11)]
+    assert ids(get(api, "/app/v1/tasks", project="other")[1]) == []
+
+
+def test_tasks_filter_by_marker_and_priority(api) -> None:
+    assert ids(get(api, "/app/v1/tasks", marker="DONE")[1]) == [uid(2)]
+    assert ids(get(api, "/app/v1/tasks", marker="todo,now")[1]) == [uid(1), uid(12), uid(11), uid(16)]
+    assert ids(get(api, "/app/v1/tasks", priority="b")[1]) == [uid(12)]
+
+
+def test_tasks_on_hidden_pages_or_under_hidden_blocks_are_left_out(api) -> None:
+    every = ids(get(api, "/app/v1/tasks", marker="TODO,DOING,NOW,DONE")[1])
+    assert uid(14) not in every and uid(30) not in every
+
+
+@pytest.mark.parametrize("params", [{"marker": "FOO"}, {"priority": "Z"}, {"area": "home"}])
+def test_bad_task_filters_are_400(api, params) -> None:
+    assert get(api, "/app/v1/tasks", **params)[0] == 400
+
+
+# -- today ---------------------------------------------------------------------
+
+
+def test_today_gathers_journal_queries_and_due_cards(api) -> None:
+    status, body = get(api, "/app/v1/today", date="2026-01-02")
+    assert status == 200
+    assert set(body) == {"date", "journal", "week_plan", "now", "cards_due", "resolved"}
+    assert body["date"] == "2026-01-02"
+    assert body["journal"]["name"] == "Jan 2nd, 2026"
+    assert [t["uuid"] for t in body["now"]] == [uid(16)]
+    assert [t["uuid"] for t in body["week_plan"]] == [uid(16)]
+    # 21: past schedule; 23: never reviewed. 22 is due in 2027; 31 is on a hidden page.
+    assert body["cards_due"] == 2
+
+
+def test_today_without_a_journal_or_queries(api, config) -> None:
+    config.queries = {}
+    _, body = get(api, "/app/v1/today", date="2026-01-03")
+    assert body["journal"] is None and body["week_plan"] == [] and body["now"] == []
+
+
+def test_today_defaults_to_the_server_date(api) -> None:
+    assert get(api, "/app/v1/today")[1]["date"] == datetime.date.today().isoformat()
+
+
+# -- errors --------------------------------------------------------------------
+
+
+def test_reads_need_a_token(api) -> None:
+    del api.headers["Authorization"]
+    for path in ("/app/v1/today", "/app/v1/pages/Projects", f"/app/v1/blocks/{uid(1)}",
+                 "/app/v1/search?q=a", "/app/v1/tasks"):
+        assert api.get(path).status_code == 401
+
+
+def test_an_error_answer_from_logseq_is_502_not_an_empty_result(api, graph) -> None:
+    graph.fail_on = "logseq.Editor.getPageBlocksTree"
+    status, body = get(api, "/app/v1/pages/Projects")
+    assert status == 502 and body["error"]["code"] == "backend_error"
+
+
+def test_a_failing_blacklist_query_fails_the_read_instead_of_leaking(api, graph) -> None:
+    graph.fail_on = "logseq.DB.datascriptQuery"
+    assert get(api, "/app/v1/pages/Projects")[0] == 502
+
+
+def test_logseq_down_is_503(tmp_path, config) -> None:
+    class Down:
+        async def call(self, method, args=None):
+            try:
+                raise httpx.ConnectError("refused")
+            except httpx.ConnectError as exc:
+                raise LogseqError(f"network error calling {method}: {exc}") from exc
+
+    store = DeviceStore(tmp_path)
+    _, token = store.add("iPhone")
+    app = build_app(store, reader_factory=lambda: Reader(Backend(Down()), config))
+    r = TestClient(app).get("/app/v1/tasks", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "backend_down"
+
+
+def test_the_default_reader_uses_the_running_servers_client_and_config(tmp_path, graph, config, monkeypatch) -> None:
+    """Without a factory the app reads through the MCP server's own client and config."""
+    from mcp_server_logseq import server
+
+    monkeypatch.setattr(server, "app_config", config)
+    monkeypatch.setattr(server, "_client", graph)
+    store = DeviceStore(tmp_path)
+    _, token = store.add("iPhone")
+    r = TestClient(build_app(store)).get("/app/v1/tasks", params={"area": "work"},
+                                          headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200
+    assert [t["uuid"] for t in r.json()["tasks"]] == [uid(11)]

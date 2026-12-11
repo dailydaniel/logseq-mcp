@@ -6,7 +6,10 @@ its own per-device tokens: an agent's MCP token is not valid here, and a
 device token is not valid on `/mcp`.
 
 - `devices.py` — device tokens and roles in a SQLite state file.
-- `api.py`     — the Starlette app: token check, JSON errors, endpoints.
+- `api.py`     — the Starlette app: token check, JSON errors, routes.
+- `reads.py`   — the read endpoints, behind the blacklist.
+- `blocks.py`  — the contract's Block/Page/Task shapes (pure).
+- `backend.py` — Logseq calls with every answer checked.
 - `cli.py`     — the `kvali` command (`kvali devices ...`).
 """
 

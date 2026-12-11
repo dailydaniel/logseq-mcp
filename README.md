@@ -180,7 +180,9 @@ distinct secret from `LOGSEQ_API_TOKEN`:
 An optional second listener serves a REST API for a native phone app, with
 its own per-device tokens (an MCP token is not valid there, nor a device token
 on `/mcp`). Contract and roadmap: [`docs/app-api-v1.md`](docs/app-api-v1.md).
-So far: the listener, device tokens and `GET /app/v1/meta`.
+So far: the listener, device tokens, `GET /app/v1/meta` and the read
+endpoints (`today`, `pages/{name}`, `blocks/{uuid}`, `search`, `tasks`), behind
+the same blacklist as the MCP tools.
 
 ```bash
 mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001
