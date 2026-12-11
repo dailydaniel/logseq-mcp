@@ -33,6 +33,7 @@ _REPEATER_RE = re.compile(r"(?:^|\s)(?:\.\+|\+\+|\+)\d+[hdwmy]\b")
 _LEAD_PRIORITY_RE = re.compile(r"^(\s*#+\s+)?\[#([ABCabc])\]\s*")
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _DRAWER_RE = re.compile(r"^\s*:(LOGBOOK|PROPERTIES):\s*$", re.IGNORECASE)
+_END_RE = re.compile(r"^\s*:END:\s*$", re.IGNORECASE)
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 PLACEHOLDER = "<excluded block>"
@@ -55,26 +56,47 @@ def iso_day(journal_day: Any) -> Optional[str]:
 
 def _lines(content: str) -> list[tuple[str, str]]:
     """Each line of a block with its kind: text, code (inside a fence, kept
-    verbatim), drawer (LOGBOOK/PROPERTIES), property or date."""
+    verbatim), logbook (the LOGBOOK drawer), drawer (a PROPERTIES drawer),
+    property or date."""
     return classify((content or "").splitlines())
 
 
+def _closes(lines: list[str], start: int) -> bool:
+    """A drawer opened at `start` has its `:END:` before any code fence."""
+    for line in lines[start + 1:]:
+        if _END_RE.match(line):
+            return True
+        if _FENCE_RE.match(line):
+            return False
+    return False
+
+
 def classify(lines: list[str]) -> list[tuple[str, str]]:
-    """`_lines` for lines already split (the writes split on "\n" only)."""
+    """`_lines` for lines already split (the writes split on "\n" only).
+
+    A `:LOGBOOK:` or `:PROPERTIES:` line opens a drawer only when an `:END:`
+    closes it: an unclosed one is the owner's text, and treating the rest of
+    the block as a drawer would hide it — or drop it on a write."""
     out: list[tuple[str, str]] = []
-    in_fence = in_drawer = False
-    for line in lines:
-        if _FENCE_RE.match(line) and not in_drawer:
+    in_fence = False
+    drawer: Optional[str] = None
+    for i, line in enumerate(lines):
+        if drawer:
+            out.append((line, drawer))
+            if _END_RE.match(line):
+                drawer = None
+            continue
+        if _FENCE_RE.match(line):
             in_fence = not in_fence
             out.append((line, "code"))
-        elif in_fence:
+            continue
+        if in_fence:
             out.append((line, "code"))
-        elif in_drawer:
-            out.append((line, "drawer"))
-            in_drawer = line.strip().upper() != ":END:"
-        elif _DRAWER_RE.match(line):
-            in_drawer = True
-            out.append((line, "drawer"))
+            continue
+        m = _DRAWER_RE.match(line)
+        if m and _closes(lines, i):
+            drawer = "logbook" if m.group(1).upper() == "LOGBOOK" else "drawer"
+            out.append((line, drawer))
         elif _DATE_LINE_RE.match(line):
             out.append((line, "date"))
         elif _PROP_RE.match(line):

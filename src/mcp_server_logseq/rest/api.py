@@ -46,7 +46,8 @@ PUBLIC_PATHS: frozenset[str] = frozenset()
 # Writes: a request body, and a block's text, are capped.
 BODY_MAX = 256 * 1024
 CONTENT_MAX = 64 * 1024
-_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+_ORG_ID_RE = re.compile(r"^\s*:id:\s*(\S*)\s*$", re.IGNORECASE)
 
 log = logging.getLogger(__name__)
 
@@ -234,17 +235,25 @@ def _uuid(value, field: str) -> str:
     return value.strip().lower()  # Swift's uuidString is upper case; Logseq's are lower
 
 
-def _text(value, field: str, ids: Optional[str] = None) -> str:
-    """A block's text: a non-blank string, capped. An `id::` line in it must
-    name the block itself (`ids`): Logseq keys blocks on it."""
+def _text(value, field: str, ids: str) -> str:
+    """A block's text: a non-blank string, capped. An `id::` (or org `:id:`)
+    line in it must name the block itself (`ids`): Logseq keys blocks on it.
+    And no `((ref))` to itself: Logseq deletes those on save, so the write
+    would never read back as sent."""
     if not isinstance(value, str) or not value.strip():
         raise BadRequest(f"{field} must be a non-empty string")
     if len(value) > CONTENT_MAX:
         raise BadRequest(f"{field} is longer than {CONTENT_MAX} characters")
-    for line in value.split("\n"):
+    for line in value.splitlines():
         m = _PROP_RE.match(line)
-        if m and m.group(1).lower() == "id" and (m.group(2) or "").strip().lower() != ids:
-            raise BadRequest(f"{field} has an id:: line for another block")
+        named = (m.group(2) or "") if m and m.group(1).lower() == "id" else None
+        org = _ORG_ID_RE.match(line)
+        if org:
+            named = org.group(1)
+        if named is not None and named.strip().lower() != ids:
+            raise BadRequest(f"{field} has an id line for another block")
+    if f"(({ids}))" in value.lower():
+        raise BadRequest(f"{field} refers to its own block")
     return value
 
 
@@ -306,7 +315,7 @@ async def post_journal(request: Request) -> JSONResponse:
         data.update(await _body(request))
         _fields(data, ("client_id", "date", "time", "text"), ("under",))
         client_id = _uuid(data["client_id"], "client_id")
-        if not isinstance(data["time"], str) or not _TIME_RE.match(data["time"]):
+        if not isinstance(data["time"], str) or not _TIME_RE.fullmatch(data["time"]):
             raise BadRequest("time must be HH:MM")
         if not isinstance(data["date"], str):
             raise BadRequest("date must be YYYY-MM-DD")

@@ -180,8 +180,9 @@ def test_sqlite_failures_surface_as_state_errors(store) -> None:
         os.chmod(store.path, 0o600)
 
 
-def test_a_state_file_from_step_2_gains_the_write_audit(tmp_path, clock) -> None:
-    """Schema 1 (devices only) is migrated in place: devices kept, audit added."""
+def test_a_state_file_from_step_2_gains_the_write_audit_and_stays_readable(tmp_path, clock) -> None:
+    """A step-2 file gets the audit table in place, devices kept, and keeps
+    schema version 1: a server rolled back to step 2/3 still opens it."""
     path = tmp_path / "state.sqlite3"
     conn = sqlite3.connect(path)
     conn.execute(
@@ -200,7 +201,9 @@ def test_a_state_file_from_step_2_gains_the_write_audit(tmp_path, clock) -> None
     store = DeviceStore(tmp_path, clock=clock)
     assert [d.name for d in store.list()] == ["old phone"]
     store.record_write("d1", "POST /journal", "u1", 201)
-    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 1
+    DeviceStore(tmp_path, clock=clock)  # reopening is a no-op
+    assert len(store.recent_writes()) == 1
 
 
 def test_the_write_audit_keeps_the_newest_first(store, clock) -> None:

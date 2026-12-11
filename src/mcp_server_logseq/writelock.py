@@ -5,7 +5,11 @@ writes never overlap: an agent's `write_note` and a phone's journal note queue
 behind each other. Reads take no lock.
 
 Both listeners run in one event loop (`_serve_all`), so an `asyncio.Lock` is
-enough. It is kept per loop: an asyncio lock is bound to the loop that first
+enough. It covers this process only: an agent running its own stdio server
+writes outside it, which is why a deployment with the App API points every
+agent at the one Streamable HTTP server.
+
+The lock is kept per loop: an asyncio lock is bound to the loop that first
 waits on it, and tests run many loops in one process.
 """
 

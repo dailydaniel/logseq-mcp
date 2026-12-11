@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 from typing import Any, Optional
 
 from ..blacklist import canon_page_name
@@ -33,7 +34,9 @@ from ..writelock import write_lock
 from ..writes import VERIFY_DELAY
 from .backend import Backend, BackendError
 from .blocks import parse_dates
-from .edits import KEEP, comparable, journal_content, referenced_pages, remove_logbook, rewrite_task
+from .edits import (
+    KEEP, Unsupported, comparable, journal_content, referenced_pages, remove_logbook, rewrite_task,
+)
 from .reads import BadRequest, NotFound, Reader, _page_entity_name, _utc_now
 
 
@@ -56,8 +59,17 @@ class Unprocessable(Exception):
         self.message = message
 
 
+log = logging.getLogger(__name__)
+
+
 def _not_persisted() -> BackendError:
-    return BackendError(502, "backend_error", "Logseq did not keep the write; re-read and retry")
+    return BackendError(502, "backend_error", "Logseq did not keep the write; retry it")
+
+
+def _saved_otherwise() -> BackendError:
+    # Written, but Logseq changed the text on save: a retry would only meet a
+    # 422 or a 409, so the app should re-read the block instead.
+    return BackendError(502, "backend_error", "Logseq saved the block with other text; re-read it")
 
 
 class Writer:
@@ -91,7 +103,8 @@ class Writer:
                 raise  # written, but the blacklist hides it now
             raise _not_persisted() from None
         if comparable(out["block"]["content"]) != comparable(written):
-            raise _not_persisted()
+            log.warning("App API: block %s reads back with other text than was written", uuid)
+            raise _saved_otherwise()
         return out
 
     async def _replay(self, reader: Reader, client_id: str, content: str) -> Optional[dict]:
@@ -193,8 +206,13 @@ class Writer:
             reader = self._reader()
             raw, _ = await reader.writable_block(uuid)
             current = raw.get("content") or ""
-            target = rewrite_task(current, **{k: changes.get(k, KEEP) for k in
-                                              ("marker", "priority", "scheduled", "deadline")})
+            if raw.get("preBlock?") or raw.get("pre-block?"):
+                raise Unprocessable("unsupported", "a page's properties block is not a task")
+            try:
+                target = rewrite_task(current, **{k: changes.get(k, KEEP) for k in
+                                                  ("marker", "priority", "scheduled", "deadline")})
+            except Unsupported as exc:
+                raise Unprocessable("unsupported", str(exc)) from None
             if comparable(target) == comparable(current):
                 return 200, await reader.block(uuid)
             if parse_marker(current)[0] != expect_marker:

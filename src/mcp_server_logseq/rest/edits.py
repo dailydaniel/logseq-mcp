@@ -37,8 +37,6 @@ KEEP: Any = object()  # "leave this field as it is" in `rewrite_task`
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")  # Logseq writes English
 _HEADING_RE = re.compile(r"^(\s*#+\s+)")
 _TIME_RE = re.compile(r"\s(\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?)")
-_LOGBOOK_START_RE = re.compile(r"^\s*:LOGBOOK:\s*$", re.IGNORECASE)
-_DRAWER_END_RE = re.compile(r"^\s*:END:\s*$", re.IGNORECASE)
 
 
 def _prop_key(line: str) -> str:
@@ -49,15 +47,16 @@ def _prop_key(line: str) -> str:
 def comparable(content: str) -> str:
     """What two block texts must share to count as the same.
 
-    Logseq-managed lines are left out (hidden properties, drawers), and
-    property and date lines are compared as sets: on save Logseq moves them
-    (`id::` up under the title, SCHEDULED below the properties) and may change
-    a key's case, none of which changes the block. Text lines keep their order."""
+    Logseq-managed lines are left out (hidden properties, the LOGBOOK drawer),
+    and property and date lines are compared as sets: on save Logseq moves
+    them (`id::` up under the title, SCHEDULED below the properties) and may
+    change a key's case, none of which changes the block. Every other line —
+    text, code, a PROPERTIES drawer — is compared in order."""
     text: list[str] = []
     props: list[str] = []
     dates: list[str] = []
     for line, kind in classify((content or "").split("\n")):
-        if kind == "drawer":
+        if kind == "logbook":
             continue
         if kind == "property":
             m = _PROP_RE.match(line)
@@ -72,43 +71,51 @@ def comparable(content: str) -> str:
 
 
 def remove_logbook(content: str) -> str:
-    """The content without its `:LOGBOOK:` drawer (outside code fences).
+    """The content without its `:LOGBOOK:` drawer (a closed one, outside code).
 
     An edit from the app never carries the logbook: Logseq keeps the block's
     current one when the new text has none, and a stale copy from the phone
     would drop the CLOCK lines written since."""
-    out: list[str] = []
-    in_logbook = False
-    for line, kind in classify((content or "").split("\n")):
-        if in_logbook:
-            in_logbook = not _DRAWER_END_RE.match(line)
-            continue
-        if kind == "drawer" and _LOGBOOK_START_RE.match(line):
-            in_logbook = True
-            continue
-        out.append(line)
-    return "\n".join(out)
+    return "\n".join(
+        line for line, kind in classify((content or "").split("\n")) if kind != "logbook"
+    )
+
+
+# Innermost `[[link]]`, and the target of an org-style `[[link][label]]`.
+_INNER_LINK_RE = re.compile(r"\[\[([^\[\]]+)\]")
+_TRAILING_PUNCT = ".,;:!?)\"'»”’"
 
 
 def referenced_pages(content: str) -> set[str]:
-    """Pages a text would reference: `[[links]]`, `#tags` and property values.
+    """Every page a text might make Logseq reference — on purpose too many.
 
-    Property values count because Logseq turns them into page refs too (`type::
-    x` refs page `x`); reading every comma-separated value as a page name may
-    over-count, which only makes the blacklist check stricter."""
-    pages, tags, _ = extract_refs(content or "")
-    names = set(pages) | set(tags)
-    for line, kind in classify((content or "").split("\n")):
-        if kind != "property" or _prop_key(line) in HIDDEN_PROPERTIES:
+    Links (also nested ones and `[[target][label]]`), tags (also without
+    trailing punctuation: `#x.`), property names (Logseq makes a page of each
+    one that is not built in) and property values, comma by comma. A name
+    counted that Logseq would not ref only makes the blacklist check stricter;
+    one it would ref and this missed would hide the written block from the app."""
+    text = content or ""
+    pages, tags, _ = extract_refs(text)
+    names = set(pages) | set(tags) | set(_INNER_LINK_RE.findall(text))
+    for line, kind in classify(text.split("\n")):
+        if kind != "property":
             continue
-        value = _PROP_RE.match(line).group(2) or ""
-        for part in value.split(","):
-            name = part.strip().removeprefix("#").strip()
+        m = _PROP_RE.match(line)
+        key = m.group(1)
+        if key.lower() in HIDDEN_PROPERTIES:  # Logseq refs neither their names nor values
+            continue
+        names.add(key)
+        for part in (m.group(2) or "").split(","):
+            name = part.strip().lstrip("#").strip()
             if name.startswith("[[") and name.endswith("]]"):
                 name = name[2:-2]
-            if name.strip():
-                names.add(name.strip())
-    return names
+            names.add(name)
+    out = set()
+    for name in names:
+        for candidate in (name, name.rstrip(_TRAILING_PUNCT)):
+            if candidate.strip():
+                out.add(candidate.strip())
+    return out
 
 
 def journal_content(time: str, text: str) -> str:
@@ -153,12 +160,23 @@ def date_stamp(kind: str, day: str, time: str = "") -> str:
     return f"{kind}: <{day} {_WEEKDAYS[d.weekday()]}{time}>"
 
 
+class Unsupported(ValueError):
+    """The block's shape is one `rewrite_task` will not touch."""
+
+
+_STAMP_KEY_RE = re.compile(r"(SCHEDULED|DEADLINE):")
+
+
 def _set_dates(lines: list[str], changes: dict) -> list[str]:
     kinds = classify(lines)
     stamps: dict[str, re.Match] = {}
     date_rows = [i for i, (_, kind) in enumerate(kinds) if kind == "date"]
     for i in date_rows:
-        for m in _DATE_RE.finditer(lines[i]):
+        found = list(_DATE_RE.finditer(lines[i]))
+        if len(found) != len(_STAMP_KEY_RE.findall(lines[i])):
+            # `SCHEDULED: <someday>`: rewriting the line would drop it.
+            raise Unsupported("the block has a date line the server cannot read")
+        for m in found:
             stamps.setdefault(m.group(1), m)
     new: list[str] = []
     for kind in ("SCHEDULED", "DEADLINE"):
@@ -193,8 +211,13 @@ def rewrite_task(
     deadline: Any = KEEP,
 ) -> str:
     """The content with the given fields changed (`None` removes one, `KEEP`
-    leaves it). Properties, the logbook and every other line stay as they are."""
+    leaves it). Properties, the logbook and every other line stay as they are.
+    Raises `Unsupported` for a block that does not start with a text line, or
+    whose date lines it cannot read."""
     lines = (content or "").split("\n")
+    if classify(lines)[0][1] != "text":
+        # A first line that is a property, code, a drawer or a date is no task title.
+        raise Unsupported("the block does not start with a line of text")
     heading, old_marker, old_priority, rest = _split_head(lines[0])
     if marker is not KEEP or priority is not KEEP:
         lines[0] = _join_head(

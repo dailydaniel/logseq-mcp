@@ -40,7 +40,8 @@ LAST_SEEN_TIMEOUT = 1.0
 
 # Migration N (1-based) brings the schema from version N-1 to N; each is a
 # tuple of single statements. The current version is kept in
-# `PRAGMA user_version`. Later steps append, never edit.
+# `PRAGMA user_version`. Later steps append, never edit. A version bump makes
+# older servers refuse the file, so it is only for changes they cannot live with.
 _MIGRATIONS: tuple[tuple[str, ...], ...] = (
     (
         """
@@ -56,21 +57,23 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
-    (
-        # The technical audit of App API writes (contract §3): who, when, which
-        # call, which block, how it ended. Never the content.
-        """
-        CREATE TABLE writes (
-            id         INTEGER PRIMARY KEY,
-            at         TEXT NOT NULL,
-            device_id  TEXT NOT NULL,
-            endpoint   TEXT NOT NULL,
-            block_uuid TEXT,
-            status     INTEGER NOT NULL
-        )
-        """,
-        "CREATE INDEX writes_at ON writes (at)",
-    ),
+)
+# New tables an older server simply never touches: created on every open, with
+# no version bump, so rolling the server back keeps working on the same file.
+_ADDITIVE: tuple[str, ...] = (
+    # The technical audit of App API writes (contract §3): who, when, which
+    # call, which block, how it ended. Never the content.
+    """
+    CREATE TABLE IF NOT EXISTS writes (
+        id         INTEGER PRIMARY KEY,
+        at         TEXT NOT NULL,
+        device_id  TEXT NOT NULL,
+        endpoint   TEXT NOT NULL,
+        block_uuid TEXT,
+        status     INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS writes_at ON writes (at)",
 )
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -237,6 +240,8 @@ class DeviceStore:
                         conn.execute(statement)
                 if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                for statement in _ADDITIVE:
+                    conn.execute(statement)
         except sqlite3.Error as exc:
             raise StateError(f"cannot use {self.path}: {exc}") from exc
 

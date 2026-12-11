@@ -151,6 +151,8 @@ def test_journal_on_a_blacklisted_journal(api, graph, config):
     ({"date": 20260102}, "date"),
     ({"time": "9:30"}, "time"),
     ({"time": "24:00"}, "time"),
+    ({"time": "10:00\n"}, "time"),
+    ({"text": f"see (({NEW}))"}, "text"),
     ({"text": "   "}, "text"),
     ({"under": "x"}, "under"),
     ({"extra": 1}, "unknown"),
@@ -207,17 +209,31 @@ def test_block_target_hidden_or_missing(api, graph, target):
     assert not graph.writes
 
 
-@pytest.mark.parametrize("content", [
+HIDING_TEXTS = [
     "about [[secret]]",
     "about #secret",
+    "about #secret.",
     "about #[[Secret/sub]]",
+    "[[a [[secret]] b]]",
     "a note\nrelated:: secret",
     "a note\nrelated:: [[x]], [[secret]]",
-])
+    "a note\nsecret:: 1",  # a property name is a page ref too
+]
+
+
+@pytest.mark.parametrize("content", HIDING_TEXTS)
 def test_block_text_that_would_reference_a_hidden_page(api, graph, content):
     r = api.post("/app/v1/blocks", json={"client_id": NEW, "content": content, "page": "Projects"})
     assert r.status_code == 404
     assert not graph.writes
+
+
+@pytest.mark.parametrize("content", HIDING_TEXTS)
+def test_the_fake_agrees_those_texts_would_hide_the_block(graph, content):
+    """The check above refuses what Logseq (here: the fake's own ref parser)
+    would really hide — not just what the server's parser thinks."""
+    b = graph.block(graph._page_by_name("Projects").id, content)
+    assert "secret" in {n.split("/")[0] for n in graph._refs(b)}
 
 
 @pytest.mark.parametrize("body", [
@@ -370,6 +386,30 @@ def test_edit_hidden_or_missing(api, graph, uuid):
     assert not graph.writes
 
 
+def test_edit_keeps_an_unclosed_logbook_line_and_what_follows(api, graph):
+    """`:LOGBOOK:` with no `:END:` is the owner's text: an edit of the title
+    must not drop the lines under it, and an edit of those lines must land."""
+    b = graph.block_by_uuid(uid(2))
+    b.content = "Org cheatsheet\n:LOGBOOK:\nline the owner wrote\nanother line"
+    new = b.content.replace("cheatsheet", "cheat sheet")
+    r = api.patch(f"/app/v1/blocks/{uid(2)}", json={"base": b.content, "content": new})
+    assert r.status_code == 200 and b.content == new
+    tail = new.replace("another line", "another line, edited")
+    r = api.patch(f"/app/v1/blocks/{uid(2)}", json={"base": new, "content": tail})
+    assert r.status_code == 200 and b.content == tail
+
+
+def test_edit_that_logseq_saves_with_other_text(api, graph):
+    real = graph._updateBlock
+
+    def normalising(uuid, content, opts=None):
+        return real(uuid, content.replace("  ", " "), opts)
+
+    graph._updateBlock = normalising
+    r = api.patch(f"/app/v1/blocks/{uid(2)}", json={"base": "DONE Old thing", "content": "DONE  Old"})
+    assert r.status_code == 502 and "re-read" in r.json()["error"]["message"]
+
+
 def test_edit_to_reference_a_hidden_page(api, graph):
     r = api.patch(f"/app/v1/blocks/{uid(2)}", json={"base": "DONE Old thing", "content": "see [[secret]]"})
     assert r.status_code == 404
@@ -382,6 +422,10 @@ def test_edit_to_reference_a_hidden_page(api, graph):
     {"base": None, "content": "x"},
     {"base": "DONE Old thing", "content": ""},
     {"base": "DONE Old thing", "content": f"x\nid:: {NEW}"},
+    {"base": "DONE Old thing", "content": f"x\n:PROPERTIES:\n:id: {NEW}\n:END:"},
+    {"base": "DONE Old thing", "content": f"x\rid:: {NEW}"},
+    {"base": "DONE Old thing", "content": f"see (({uid(2)}))"},  # Logseq deletes a self-ref
+    {"base": "DONE Old thing", "content": f"see (({uid(2).upper()}))"},
 ])
 def test_edit_bad_bodies(api, graph, body):
     r = api.patch(f"/app/v1/blocks/{uid(2)}", json=body)
@@ -445,6 +489,26 @@ def test_task_marker_removed_keeps_the_rest(api, graph):
 def test_task_repeating_is_unsupported(api, graph):
     r = task(api, uid(1), expect_marker="TODO", marker="DONE")
     assert r.status_code == 422 and err(r) == "unsupported"
+    assert not graph.writes
+
+
+@pytest.mark.parametrize("uuid,content", [
+    (uid(20), None),  # the Notes page's properties block (preBlock?)
+    (uid(2), "type:: note\nmore"),
+    (uid(2), "```py\nprint(1)\n```"),
+])
+def test_task_on_a_block_without_a_title_line(api, graph, uuid, content):
+    if content is not None:
+        graph.block_by_uuid(uuid).content = content
+    r = task(api, uuid, expect_marker=None, marker="TODO")
+    assert r.status_code == 422 and err(r) == "unsupported"
+    assert not graph.writes
+
+
+def test_task_with_an_unreadable_date(api, graph):
+    graph.block_by_uuid(uid(12)).content = "TODO x\nSCHEDULED: <someday>"
+    r = task(api, uid(12), expect_marker="TODO", deadline="2026-01-09")
+    assert r.status_code == 422
     assert not graph.writes
 
 
@@ -540,16 +604,26 @@ def test_rest_writes_do_not_overlap(graph, config):
     assert "logseq.Editor.getBlock" in seq[first + 1:second]
 
 
-WRITE_TOOLS = ("write_note", "create_task", "set_page_properties", "edit_block",
-               "edit_blocks", "set_task_status", "add_journal_tasks", "add_journal_note")
+# Every MCP tool is locked unless it is known to only read: a new write tool
+# fails this test until it takes the lock (or is listed here as read-only).
+READ_ONLY_TOOLS = {
+    "search", "find_tasks", "list_pages", "get_logseq_guide", "list_custom_queries",
+    "custom_query", "datascript_query", "read_page", "read_block", "query_now",
+    "query_week_plan", "list_work_projects", "list_agents", "get_worklog_setup_template",
+}
 
 
-def test_every_mcp_write_tool_takes_the_lock():
+def test_every_mcp_tool_that_can_write_takes_the_lock():
+    import asyncio as aio
+
     locked_code = server.locked(lambda: None).__code__
-    for name in WRITE_TOOLS:
-        assert getattr(server, name).__code__ is locked_code, name
-    for name in ("read_page", "search", "find_tasks", "list_agents"):
+    names = {t.name for t in aio.run(server.mcp.list_tools())}
+    dynamic = {n for n in names if n.startswith("query_")}
+    for name in sorted(names - READ_ONLY_TOOLS - dynamic):
+        assert getattr(server, name).__code__ is locked_code, f"{name} writes without the lock"
+    for name in sorted((READ_ONLY_TOOLS - dynamic) & names):
         assert getattr(server, name).__code__ is not locked_code, name
+    assert "write_note" in names and "add_journal_note" in names
 
 
 def test_an_mcp_write_waits_for_a_rest_write(monkeypatch):

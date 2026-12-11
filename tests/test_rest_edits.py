@@ -57,10 +57,39 @@ def test_remove_logbook():
     assert remove_logbook("plain") == "plain"
 
 
+@pytest.mark.parametrize("text", [
+    "Org cheatsheet\n:LOGBOOK:\nline the owner wrote\nanother line",  # never closed
+    "x\n:LOGBOOK:\n```\n:END:\n```",  # its :END: is inside code
+    "x\n:PROPERTIES:\nmine",
+])
+def test_an_unclosed_drawer_is_text(text):
+    assert remove_logbook(text) == text
+    assert comparable(text) != comparable(text + " changed")
+    assert comparable(text) != comparable(text.rsplit("\n", 1)[0])
+
+
+def test_a_properties_drawer_is_compared():
+    a = "x\n:PROPERTIES:\n:owner: me\n:END:"
+    assert comparable(a) != comparable(a.replace("me", "you"))
+
+
 def test_referenced_pages():
     text = "Meet [[A b]] #tag #[[c d]] [#A]\ntype:: x, [[Y]], #z\nid:: 1\ncollapsed:: true"
-    assert referenced_pages(text) == {"A b", "tag", "c d", "x", "Y", "z"}
+    assert referenced_pages(text) == {"A b", "tag", "c d", "type", "x", "Y", "z"}
     assert referenced_pages("no refs") == set()
+
+
+@pytest.mark.parametrize("text,hidden", [
+    ("note\nsecret:: x", "secret"),  # a property name is a page ref
+    ("note\nSecret/sub:: x", "Secret/sub"),
+    ("about #secret.", "secret"),  # trailing punctuation is not part of the tag
+    ("about #secret, then", "secret"),
+    ("[[a [[secret]] b]]", "secret"),  # nested
+    ("[[secret][the label]]", "secret"),  # org-style link
+    ("x\nrel:: a,[[secret]] , b", "secret"),
+])
+def test_referenced_pages_finds_what_logseq_refs(text, hidden):
+    assert hidden in referenced_pages(text)
 
 
 @pytest.mark.parametrize("text,want", [
@@ -138,6 +167,27 @@ def test_dates_inside_code_are_not_touched():
     code = "TODO x\n```\nSCHEDULED: <2026-01-05 Mon>\n```"
     out = rewrite_task(code, scheduled="2026-02-01")
     assert out.count("SCHEDULED") == 2 and out.endswith("```\nSCHEDULED: <2026-01-05 Mon>\n```")
+
+
+@pytest.mark.parametrize("content", [
+    "type:: note\ntags:: demo",
+    "```py\nprint(1)\n```",
+    "SCHEDULED: <2026-01-05 Mon>",
+])
+def test_a_block_without_a_title_line_is_not_rewritten(content):
+    from mcp_server_logseq.rest.edits import Unsupported
+
+    with pytest.raises(Unsupported):
+        rewrite_task(content, marker="TODO")
+
+
+def test_an_unreadable_date_line_is_not_dropped():
+    from mcp_server_logseq.rest.edits import Unsupported
+
+    with pytest.raises(Unsupported):
+        rewrite_task("TODO x\nSCHEDULED: <someday>\nbody", deadline="2026-01-09")
+    # left alone when the dates are not touched
+    assert rewrite_task("TODO x\nSCHEDULED: <someday>", marker="DONE") == "DONE x\nSCHEDULED: <someday>"
 
 
 @pytest.mark.parametrize("day,want", [

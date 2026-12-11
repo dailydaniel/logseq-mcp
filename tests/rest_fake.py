@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from mcp_server_logseq.blacklist import canon_page_name
-from mcp_server_logseq.normalize import extract_refs, parse_marker
+from mcp_server_logseq.normalize import parse_marker
 
 
 @dataclass
@@ -42,6 +42,13 @@ class Block:
     # False: Logseq makes no refs from this content (e.g. a [[ref]] inside
     # inline code), while the content regex still sees one.
     logseq_refs: bool = True
+
+
+_LINK_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
+_TAG_RE = re.compile(r"(?<![\w\[\]])#(?:\[\[([^\[\]]+)\]\]|([^\s#\[\],]+))")
+_FAKE_PROP_RE = re.compile(r"^\s*([^\s:]+)::(?:\s+(.*))?$")
+_HIDDEN = {"id", "collapsed", "heading", "created-at", "updated-at"}
+_EDITABLE = {"tags", "alias", "title", "icon", "template", "public"}
 
 
 def uid(n: int) -> str:
@@ -88,10 +95,25 @@ class FakeLogseq:
         return next((p for p in self.pages.values() if canon_page_name(p.name) == c), None)
 
     def _refs(self, b: Block) -> set[str]:
+        """Page refs the way Logseq makes them — written apart from the server's
+        own parsing (normalize.extract_refs, edits.referenced_pages), so a test
+        of the server's blacklist check cannot pass by sharing its blind spots:
+        innermost links, tags without trailing punctuation, property names
+        (unless built in) and property values."""
         if not b.logseq_refs:
             return set()
-        pages, tags, _ = extract_refs(b.content)
-        return {canon_page_name(x) for x in pages + tags}
+        names = set(_LINK_RE.findall(b.content))
+        for bracketed, word in _TAG_RE.findall(b.content):
+            names.add(bracketed or word.rstrip(".,;:!?"))
+        for line in b.content.split("\n"):
+            m = _FAKE_PROP_RE.match(line)
+            if not m or m.group(1).lower() in _HIDDEN:
+                continue
+            if m.group(1).lower() not in _EDITABLE:
+                names.add(m.group(1))
+            for value in (m.group(2) or "").split(","):
+                names.add(value.strip().lstrip("#").strip("[]").strip())
+        return {canon_page_name(x) for x in names if x.strip()}
 
     def _path_refs(self, b: Block) -> set[str]:
         names = set(self._refs(b)) | {canon_page_name(self.pages[b.page].name)}
