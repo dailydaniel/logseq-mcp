@@ -138,12 +138,13 @@ Block {
   text:       string            // for display: without marker, priority, properties, dates, LOGBOOK;
                                 //   ((uuid)) refs stay in it — render them from `resolved`
   marker:     "TODO"|"DOING"|"NOW"|"LATER"|"WAITING"|"DONE"|"CANCELED"|... | null
-  priority:   "A"|"B"|"C" | null
+  priority:   "A"|"B"|"C" | null  // right after the marker, or leading the block
   scheduled:  "YYYY-MM-DD" | null
   deadline:   "YYYY-MM-DD" | null
   repeats:    bool              // the date has a repeater (.+1w etc.)
   refs:       { pages: [string], tags: [string], blocks: [uuid] }
-  properties: { string: string }  // the content's `key:: value` lines as written, without `id`
+  properties: { string: string }  // the content's `key:: value` lines as written, without `id`;
+                                  //   `::` needs a space or line end after it; code fences ignored
   redacted:   bool              // hidden by the blacklist: text = "<excluded block>",
                                 //   content = "", no refs, properties or children
   children:   [Block]
@@ -192,7 +193,7 @@ refs are left out; the app shows a placeholder for them.
 | `GET /app/v1/today?date=` | `{date, journal: Page\|null, week_plan: [Task], now: [Task], cards_due: int, resolved}`; `date` defaults to the server's today. `week_plan` and `now` are the blocks with a marker from the configured `week_plan` and `now` queries (`[]` if a query is not configured). `cards_due` counts `#card` blocks due now by Logseq's own rule: never reviewed, an unparseable schedule, or a schedule already past |
 | `GET /app/v1/pages/{name}` | a whole Page; the name may contain `/` (namespaces) or be URL-encoded; `YYYY-MM-DD` means that day's journal (400 if not a real date) |
 | `GET /app/v1/blocks/{uuid}` | `{block, page, path: [{uuid, text}], resolved}` — the block with children; `path` runs from the top-level ancestor down to the parent |
-| `GET /app/v1/search?q=&limit=` | `{hits: [{block, page, journal_day}], resolved}` — `q` (≤ 200 chars) is plain text, matched case-insensitively against block content; newest journals first, then pages by name; `limit` 1–200, default 50; hits come without children |
+| `GET /app/v1/search?q=&limit=` | `{hits: [{block, page, journal_day}], resolved}` — `q` (2–200 chars) is plain text, matched case-insensitively against block content; newest journals first, then pages by name; `limit` 1–200, default 50; hits come without children |
 | `GET /app/v1/tasks?marker=TODO,DOING&priority=&project=&area=work\|personal` | `{tasks: [Task], resolved}` — all matches at once. Default markers: `TODO,DOING,NOW,LATER,WAITING`. `area=work`: the task, an ancestor or its page references the worklog namespace page (`[worklog].namespace`, default `_work`) or a page under it; `area=personal`: the rest. `project=<slug>`: the same test for `<namespace>/<slug>`. Sorted by priority, then the earliest of scheduled/deadline, then page |
 
 Blacklist on reads: a hidden page, or a block that is tainted (it, an ancestor

@@ -40,12 +40,11 @@ SEARCH_LIMIT_MAX = 200
 QUERY_MAX = 200
 _PATH_MAX = 100  # ancestors walked for a block's path, a guard against cycles
 
-_PULL = "[* {:block/page [:block/name :block/journal-day :block/original-name]}]"
-_TASK_PULL = (
-    "[* {:block/page [:block/name :block/journal-day :block/original-name]}"
-    " {:block/path-refs [:block/name]}]"
-)
-_CARD_PULL = "[:block/uuid :block/content {:block/page [:block/original-name]}]"
+SEARCH_MIN = 2
+_PAGE = "{:block/page [:block/name :block/journal-day :block/original-name]}"
+# Only what the App API reads: a `*` pull would ship every attribute of every hit.
+_PULL = f"[:block/uuid :block/content {_PAGE}]"
+_TASK_PULL = f"[:block/uuid :block/content {_PAGE} {{:block/path-refs [:block/name]}}]"
 
 
 class NotFound(Exception):
@@ -77,6 +76,15 @@ def _utc_now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def _rows(answer) -> list:
+    """A datascriptQuery answer must be a list. Logseq answers nil when no graph
+    is loaded (switching, re-indexing): reading that as "no rows" would turn the
+    blacklist's taint query into "nothing to hide"."""
+    if not isinstance(answer, list):
+        raise BackendError(502, "backend_error", "Logseq returned no query result")
+    return answer
+
+
 class Reader:
     def __init__(self, backend: Backend, config: AppConfig, now=_utc_now) -> None:
         self.backend = backend
@@ -92,9 +100,9 @@ class Reader:
         if self._bl is None:
             bl = Blacklist(self.config.blacklist.pages)
             for page in bl.pages:
-                rows = await self.backend.call("logseq.DB.datascriptQuery", [taint_query(page)])
-                if not isinstance(rows, list):
-                    rows = []
+                rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [taint_query(page)]))
+                if any(not isinstance(r, list) or len(r) < 3 for r in rows):
+                    raise BackendError(502, "backend_error", "Logseq returned a malformed result")
                 bl.load_taint(rows)
             self._bl = bl
         return self._bl
@@ -120,13 +128,42 @@ class Reader:
     def _hidden(self, bl: Blacklist, norm: dict, page: Optional[str]) -> bool:
         return bool(page and bl.is_page_excluded(page)) or bl.is_block_excluded(norm)
 
+    async def _pull_by_uuids(self, uuids: list[str]) -> dict[str, dict]:
+        """One query for many blocks: uuid → raw pull (uuid, content, page)."""
+        wanted = sorted({u.lower() for u in uuids if is_uuid(u)})
+        if not wanted:
+            return {}
+        uset = "#{" + " ".join(_edn_dumps(u) for u in wanted) + "}"
+        dq = (
+            f"[:find (pull ?b {_PULL}) :where [?b :block/uuid ?u] "
+            f"[(str ?u) ?s] [(contains? {uset} ?s)]]"
+        )
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [dq]))
+        return {
+            str(raw.get("uuid")).lower(): raw
+            for raw in q.flatten_pull_rows(rows) if raw.get("uuid")
+        }
+
     async def _visible(self, raws: list[dict]) -> list[tuple[dict, dict]]:
-        """(raw, normalized) pairs a list may show: hidden blocks left out."""
+        """(raw, normalized) pairs a list may show: hidden blocks left out.
+
+        A block whose page is unknown (a configured query that does not pull
+        `:block/page`) gets it looked up, so a page check never silently skips.
+        """
         bl = await self.blacklist()
+        pages: list[tuple[Optional[str], Optional[str]]] = [await self._page_of(r) for r in raws]
+        unknown = [r.get("uuid") for r, (name, _) in zip(raws, pages) if name is None]
+        found = await self._pull_by_uuids([u for u in unknown if isinstance(u, str)]) if unknown else {}
         out = []
-        for raw in raws:
+        for raw, (name, day) in zip(raws, pages):
+            if name is None:
+                hit = found.get(str(raw.get("uuid")).lower())
+                if hit is None:
+                    continue  # no page, no way to check it: leave it out
+                name, day = await self._page_of(hit)
+                if name is None:
+                    continue
             norm = normalize_block(raw)
-            name, day = await self._page_of(raw)
             norm["page"], norm["journal_day_iso"] = name, day
             if not self._hidden(bl, norm, name):
                 out.append((raw, norm))
@@ -144,11 +181,14 @@ class Reader:
         out: dict[str, dict] = {}
         frontier = block_ref_uuids(blocks)
         for _ in range(max(0, self.config.read.resolve_depth)):
+            todo = [u for u in frontier if u not in self._resolved]
+            if todo:  # one query per level, not one call per ref
+                found = await self._pull_by_uuids(todo)
+                for uuid in todo:
+                    self._resolved[uuid] = await self._resolve_entry(bl, found.get(uuid.lower()))
             nxt: list[str] = []
             for uuid in frontier:
-                if uuid not in self._resolved:
-                    self._resolved[uuid] = await self._resolve_one(bl, uuid)
-                entry = self._resolved[uuid]
+                entry = self._resolved.get(uuid)
                 if entry is not None and uuid not in out:
                     out[uuid] = {k: entry[k] for k in ("text", "marker", "page")}
                     nxt.extend(u for u in entry["refs"] if u not in out)
@@ -157,13 +197,12 @@ class Reader:
             frontier = nxt
         return out
 
-    async def _resolve_one(self, bl: Blacklist, uuid: str) -> Optional[dict]:
-        raw = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": False}])
-        if not isinstance(raw, dict) or not raw.get("uuid"):
+    async def _resolve_entry(self, bl: Blacklist, raw: Optional[dict]) -> Optional[dict]:
+        if raw is None:
             return None
         norm = normalize_block(raw)
         page, _ = await self._page_of(raw)
-        if self._hidden(bl, norm, page):
+        if page is None or self._hidden(bl, norm, page):
             return None
         block = to_block(norm, children=False)
         return {"text": block["text"], "marker": block["marker"], "page": page,
@@ -244,6 +283,10 @@ class Reader:
                 break  # the path is a breadcrumb: a shorter one beats no block at all
             if not isinstance(up, dict) or not up.get("uuid"):
                 break
+            # Taint should already cover ancestors, but Logseq's refs and ours
+            # can disagree (a [[ref]] in inline code): check each one anyway.
+            if bl.is_block_excluded(normalize_block(up)):
+                raise NotFound()
             path.append({"uuid": up["uuid"], "text": block_text(up.get("content") or "")})
             parent = up.get("parent", {}).get("id") if isinstance(up.get("parent"), dict) else None
         path.reverse()
@@ -255,8 +298,8 @@ class Reader:
 
     async def search(self, query: str, limit: Optional[str]) -> dict:
         text = (query or "").strip()
-        if not text:
-            raise BadRequest("q is required")
+        if len(text) < SEARCH_MIN:
+            raise BadRequest(f"q needs at least {SEARCH_MIN} characters")
         if len(text) > QUERY_MAX:
             raise BadRequest(f"q is longer than {QUERY_MAX} characters")
         n = self._limit(limit)
@@ -265,8 +308,7 @@ class Reader:
             f"[:find (pull ?b {_PULL}) :where [?b :block/content ?c] "
             f"[(re-pattern {pattern}) ?re] [(re-find ?re ?c)]]"
         )
-        rows = await self.backend.call("logseq.DB.datascriptQuery", [dq])
-        raws = q.flatten_pull_rows(rows if isinstance(rows, list) else [])
+        raws = q.flatten_pull_rows(_rows(await self.backend.call("logseq.DB.datascriptQuery", [dq])))
         hits = []
         for _, norm in await self._visible(raws):
             hits.append({
@@ -316,8 +358,7 @@ class Reader:
             f"[:find (pull ?b {_TASK_PULL}) :where [?b :block/marker ?m] "
             f"[(contains? {mset} ?m)]]"
         )
-        rows = await self.backend.call("logseq.DB.datascriptQuery", [dq])
-        raws = q.flatten_pull_rows(rows if isinstance(rows, list) else [])
+        raws = q.flatten_pull_rows(_rows(await self.backend.call("logseq.DB.datascriptQuery", [dq])))
 
         def under(names: set[str], root: str) -> bool:
             return any(n == root or n.startswith(root + "/") for n in names)
@@ -393,11 +434,10 @@ class Reader:
         """`#card` blocks due now, by Logseq's own rule (srs.cljs `query-scheduled`):
         never reviewed, unparseable schedule, or next schedule already past."""
         dq = (
-            f"[:find (pull ?b {_CARD_PULL}) :where [?p :block/name \"card\"] "
+            f"[:find (pull ?b {_PULL}) :where [?p :block/name \"card\"] "
             "[?b :block/refs ?p]]"
         )
-        rows = await self.backend.call("logseq.DB.datascriptQuery", [dq])
-        raws = q.flatten_pull_rows(rows if isinstance(rows, list) else [])
+        raws = q.flatten_pull_rows(_rows(await self.backend.call("logseq.DB.datascriptQuery", [dq])))
         now = self._now()
         due = 0
         for _, norm in await self._visible(raws):

@@ -18,15 +18,21 @@ import datetime
 import re
 from typing import Any, Optional
 
-from ..normalize import MARKERS, display_text
+from ..normalize import _MARKER_RE, MARKERS
 
-_PROP_RE = re.compile(r"^\s*([A-Za-z0-9_][\w.\-/]*)::\s?(.*)$")
-_DATE_LINE_RE = re.compile(
-    r"^\s*(SCHEDULED|DEADLINE):\s*<(\d{4}-\d{2}-\d{2})([^>]*)>\s*$", re.MULTILINE
-)
+# A property line: `key:: value` or `key::`. Logseq needs whitespace (or the end
+# of the line) after `::`, so `std::vector` is text. Keys may be non-ASCII.
+_PROP_RE = re.compile(r"^\s*([^\s:][^\s:]*)::(?:\s+(.*))?$")
+# A line holding only SCHEDULED/DEADLINE stamps (one or both).
+_DATE_LINE_RE = re.compile(r"^\s*(?:(?:SCHEDULED|DEADLINE):\s*<[^>]*>\s*)+$")
+_DATE_RE = re.compile(r"(SCHEDULED|DEADLINE):\s*<(\d{4}-\d{2}-\d{2})([^>]*)>")
 # Org-style repeaters: `+1w`, `++1w`, `.+1w` (h/d/w/m/y).
 _REPEATER_RE = re.compile(r"(?:^|\s)(?:\.\+|\+\+|\+)\d+[hdwmy]\b")
-_PRIORITY_RE = re.compile(r"\[#([ABCabc])\]")
+# A priority with no marker before it: `[#A] text` (Logseq reads it only here
+# or right after the marker, never mid-sentence).
+_LEAD_PRIORITY_RE = re.compile(r"^(\s*#+\s+)?\[#([ABCabc])\]\s*")
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_DRAWER_RE = re.compile(r"^\s*:(LOGBOOK|PROPERTIES):\s*$", re.IGNORECASE)
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 PLACEHOLDER = "<excluded block>"
@@ -47,13 +53,40 @@ def iso_day(journal_day: Any) -> Optional[str]:
     return None
 
 
-def parse_properties(content: str) -> dict[str, str]:
-    """`key:: value` lines of a block, without Logseq's `id`."""
-    out: dict[str, str] = {}
+def _lines(content: str) -> list[tuple[str, str]]:
+    """Each line of a block with its kind: text, code (inside a fence, kept
+    verbatim), drawer (LOGBOOK/PROPERTIES), property or date."""
+    out: list[tuple[str, str]] = []
+    in_fence = in_drawer = False
     for line in (content or "").splitlines():
-        m = _PROP_RE.match(line)
-        if m and m.group(1).lower() != "id":
-            out[m.group(1)] = m.group(2).strip()
+        if _FENCE_RE.match(line) and not in_drawer:
+            in_fence = not in_fence
+            out.append((line, "code"))
+        elif in_fence:
+            out.append((line, "code"))
+        elif in_drawer:
+            out.append((line, "drawer"))
+            in_drawer = line.strip().upper() != ":END:"
+        elif _DRAWER_RE.match(line):
+            in_drawer = True
+            out.append((line, "drawer"))
+        elif _DATE_LINE_RE.match(line):
+            out.append((line, "date"))
+        elif _PROP_RE.match(line):
+            out.append((line, "property"))
+        else:
+            out.append((line, "text"))
+    return out
+
+
+def parse_properties(content: str) -> dict[str, str]:
+    """`key:: value` lines of a block (outside code), without Logseq's `id`."""
+    out: dict[str, str] = {}
+    for line, kind in _lines(content):
+        if kind == "property":
+            m = _PROP_RE.match(line)
+            if m.group(1).lower() != "id":
+                out[m.group(1)] = (m.group(2) or "").strip()
     return out
 
 
@@ -61,38 +94,41 @@ def parse_dates(content: str) -> tuple[Optional[str], Optional[str], bool]:
     """(scheduled, deadline, repeats) from SCHEDULED:/DEADLINE: lines."""
     scheduled = deadline = None
     repeats = False
-    for m in _DATE_LINE_RE.finditer(content or ""):
-        kind, day, rest = m.group(1), m.group(2), m.group(3)
-        if kind == "SCHEDULED" and scheduled is None:
-            scheduled = day
-        elif kind == "DEADLINE" and deadline is None:
-            deadline = day
-        if _REPEATER_RE.search(rest):
-            repeats = True
+    for line, kind in _lines(content):
+        if kind != "date":
+            continue
+        for m in _DATE_RE.finditer(line):
+            kind_, day, rest = m.group(1), m.group(2), m.group(3)
+            if kind_ == "SCHEDULED" and scheduled is None:
+                scheduled = day
+            elif kind_ == "DEADLINE" and deadline is None:
+                deadline = day
+            if _REPEATER_RE.search(rest):
+                repeats = True
     return scheduled, deadline, repeats
 
 
 def parse_priority(content: str, marker_priority: Optional[str]) -> Optional[str]:
+    """The priority right after the marker, else one leading the block."""
     if marker_priority:
         return marker_priority.upper()
-    first_line = (content or "").split("\n", 1)[0]
-    m = _PRIORITY_RE.search(first_line)
-    return m.group(1).upper() if m else None
+    m = _LEAD_PRIORITY_RE.match(content or "")
+    return m.group(2).upper() if m else None
 
 
 def block_text(content: str) -> str:
-    """Display text: the MCP display text minus date lines and a priority tag."""
-    text = display_text(_DATE_LINE_RE.sub("", content or ""))
-    first, sep, rest = text.partition("\n")
-    first = re.sub(r"\s{2,}", " ", _PRIORITY_RE.sub("", first, count=1)).strip()
-    text = first + sep + rest
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    """Display text: no marker, priority, drawers, property or date lines."""
+    text = "\n".join(line for line, kind in _lines(content) if kind in ("text", "code"))
+    stripped = _MARKER_RE.sub("", text, count=1)
+    if stripped == text:
+        stripped = _LEAD_PRIORITY_RE.sub(lambda m: m.group(1) or "", text, count=1)
+    return re.sub(r"\n{3,}", "\n\n", stripped).strip()
 
 
 def is_property_only(content: str) -> bool:
     """A block whose every non-empty line is a property (a page's pre-block)."""
-    lines = [ln for ln in (content or "").splitlines() if ln.strip()]
-    return bool(lines) and all(_PROP_RE.match(ln) for ln in lines)
+    kinds = [kind for line, kind in _lines(content) if line.strip()]
+    return bool(kinds) and all(k == "property" for k in kinds)
 
 
 def redacted_block(uuid: Optional[str]) -> dict:
@@ -131,7 +167,7 @@ def to_block(norm: dict, *, children: bool = True) -> dict:
         "refs": {
             "pages": list(norm.get("page_refs") or []),
             "tags": list(norm.get("tags") or []),
-            "blocks": list(norm.get("block_refs") or []),
+            "blocks": [u for u in norm.get("block_refs") or [] if is_uuid(u)],
         },
         "properties": parse_properties(content),
         "redacted": False,

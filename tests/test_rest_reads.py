@@ -190,8 +190,9 @@ def test_search_puts_newest_journals_first_and_respects_limit(api) -> None:
     assert len(get(api, "/app/v1/search", q="TODO", limit="1")[1]["hits"]) == 1
 
 
-@pytest.mark.parametrize("params", [{}, {"q": " "}, {"q": "x" * 201}, {"q": "a", "limit": "0"},
-                                    {"q": "a", "limit": "201"}, {"q": "a", "limit": "ten"}])
+@pytest.mark.parametrize("params", [{}, {"q": " "}, {"q": "a"}, {"q": "x" * 201},
+                                    {"q": "ab", "limit": "0"}, {"q": "ab", "limit": "201"},
+                                    {"q": "ab", "limit": "ten"}])
 def test_bad_search_parameters_are_400(api, params) -> None:
     assert get(api, "/app/v1/search", **params)[0] == 400
 
@@ -262,6 +263,51 @@ def test_today_defaults_to_the_server_date(api) -> None:
 
 
 # -- errors --------------------------------------------------------------------
+
+
+def test_refs_resolve_two_hops_deep_but_never_into_hidden_or_broken_ones(api) -> None:
+    _, page = get(api, "/app/v1/pages/Notes")
+    assert set(page["resolved"]) == {uid(21), uid(26)}
+    chain = next(b for b in page["blocks"] if b["uuid"] == uid(25))
+    assert chain["refs"]["blocks"] == [uid(26)]  # the malformed ((---…)) is not a ref
+
+
+def test_a_block_under_an_ancestor_that_hides_text_is_404(api) -> None:
+    """Logseq made no ref from `[[secret]]` in inline code, so the child is not
+    tainted; the ancestor check still refuses to show it with its breadcrumb."""
+    _, page = get(api, "/app/v1/pages/Notes")
+    coded = next(b for b in page["blocks"] if b["uuid"] == uid(27))
+    assert coded["redacted"] is True
+    assert get(api, f"/app/v1/blocks/{uid(28)}")[0] == 404
+
+
+def test_a_query_that_pulls_no_page_still_gets_page_checked(api, config) -> None:
+    config.queries["now"] = CompiledQuery(
+        name="now", description="", kind="datalog",
+        query="[:find (pull ?b [:block/uuid :block/content]) :where ;fake-nopage NOW]",
+        rules=None, inputs=[], register_as_tool=True, resolve_block_refs=None,
+    )
+    now = get(api, "/app/v1/today", date="2026-01-02")[1]["now"]
+    assert [(t["uuid"], t["page"]) for t in now] == [(uid(16), "Jan 2nd, 2026")]
+
+
+def test_a_blacklisted_journal_is_null_in_today(api, config) -> None:
+    config.blacklist.pages = ["secret", "Jan 2nd, 2026"]
+    body = get(api, "/app/v1/today", date="2026-01-02")[1]
+    assert body["journal"] is None
+    assert body["now"] == [] and body["week_plan"] == []
+
+
+def test_a_null_answer_to_the_blacklist_query_is_502(api, graph) -> None:
+    graph.null_on = "logseq.DB.datascriptQuery"
+    for path in ("/app/v1/pages/Projects", "/app/v1/tasks", "/app/v1/search?q=milk"):
+        assert api.get(path).status_code == 502
+
+
+def test_a_malformed_blacklist_answer_is_502(api, graph) -> None:
+    real = graph._query
+    graph._query = lambda dq: ["junk"] if "path-refs ?p] [?b :block/uuid" in dq else real(dq)
+    assert get(api, "/app/v1/pages/Projects")[0] == 502
 
 
 def test_reads_need_a_token(api) -> None:
