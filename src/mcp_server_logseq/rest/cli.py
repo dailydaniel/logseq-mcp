@@ -3,6 +3,7 @@
     kvali devices                    list devices
     kvali devices add NAME           add a device; prints its token once
     kvali devices revoke ID          revoke a device's token
+    kvali audit [-n N]               the last N writes from the app (default 50)
 
 Run it where the server runs, with the same `LOGSEQ_MCP_STATE_DIR` (in Docker:
 `docker exec <container> uv run --no-dev kvali devices`). There is no revoke
@@ -27,7 +28,7 @@ from typing import Optional, Sequence
 
 from dotenv import load_dotenv
 
-from .devices import Device, DeviceStore, StateError, default_state_dir
+from .devices import Device, DeviceStore, StateError, WriteRecord, default_state_dir
 
 
 def _local(stamp: Optional[str]) -> str:
@@ -56,6 +57,17 @@ def _print_table(devices: list[Device]) -> None:
         print("  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip())
 
 
+def _print_writes(writes: list[WriteRecord]) -> None:
+    if not writes:
+        print("no writes")
+        return
+    header = ("TIME", "DEVICE", "CALL", "BLOCK", "STATUS")
+    rows = [(_local(w.at), w.device_id, w.endpoint, w.block_uuid or "-", w.status) for w in writes]
+    widths = [max(len(str(r[i])) for r in (header, *rows)) for i in range(len(header))]
+    for row in (header, *rows):
+        print("  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip())
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kvali", description="Manage App API devices (logseq-mcp)."
@@ -74,6 +86,9 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("--platform", default="ios", help="default: ios")
     revoke = actions.add_parser("revoke", help="revoke a device's token")
     revoke.add_argument("id", help="device id from `kvali devices`")
+
+    audit = commands.add_parser("audit", help="the latest writes from the app (no content)")
+    audit.add_argument("-n", "--limit", type=int, default=50, help="how many, newest first (default 50)")
     return parser
 
 
@@ -87,8 +102,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     print(f"state: {store.path}", file=sys.stderr)
 
-    action = args.action or "list"
+    action = "audit" if args.command == "audit" else (args.action or "list")
     try:
+        if action == "audit":
+            _print_writes(store.recent_writes(args.limit))
+            return 0
         if action == "list":
             _print_table(store.list())
             return 0

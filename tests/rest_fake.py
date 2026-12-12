@@ -1,19 +1,26 @@
-"""A tiny in-memory Logseq for App API read tests.
+"""A tiny in-memory Logseq for App API tests.
 
-It answers the handful of HTTP API calls the reads make, in the shapes the
+It answers the handful of HTTP API calls the App API makes, in the shapes the
 real API uses: getPage/getPageBlocksTree/getBlock return camelCase keys and
 `page`/`parent` as `{id}`; datascriptQuery pulls return kebab-case keys. Refs
 and path-refs are derived from content, as Logseq does.
+
+Writes follow Logseq where the App API depends on it: `customUUID` becomes an
+`id::` line, a taken uuid is an error answer, `updateBlock` keeps the `id::`
+line and the LOGBOOK when the new text leaves them out. `drop_writes` makes
+writes vanish, like the lost writes seen on a live graph.
 """
 
 from __future__ import annotations
 
+import datetime
 import re
+import uuid as uuidlib
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from mcp_server_logseq.blacklist import canon_page_name
-from mcp_server_logseq.normalize import extract_refs, parse_marker
+from mcp_server_logseq.normalize import parse_marker
 
 
 @dataclass
@@ -37,6 +44,13 @@ class Block:
     logseq_refs: bool = True
 
 
+_LINK_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
+_TAG_RE = re.compile(r"(?<![\w\[\]])#(?:\[\[([^\[\]]+)\]\]|([^\s#\[\],]+))")
+_FAKE_PROP_RE = re.compile(r"^\s*([^\s:]+)::(?:\s+(.*))?$")
+_HIDDEN = {"id", "collapsed", "heading", "created-at", "updated-at"}
+_EDITABLE = {"tags", "alias", "title", "icon", "template", "public"}
+
+
 def uid(n: int) -> str:
     return f"00000000-0000-4000-8000-{n:012d}"
 
@@ -50,6 +64,8 @@ class FakeLogseq:
         self.calls: list[str] = []
         self.fail_on: Optional[str] = None  # method name → answer {"error": ...}
         self.null_on: Optional[str] = None  # method name → answer null
+        self.drop_writes = False  # writes answer as usual but change nothing
+        self.writes: list[tuple[str, list]] = []  # every write call, with its args
 
     # -- building -----------------------------------------------------------
 
@@ -79,10 +95,25 @@ class FakeLogseq:
         return next((p for p in self.pages.values() if canon_page_name(p.name) == c), None)
 
     def _refs(self, b: Block) -> set[str]:
+        """Page refs the way Logseq makes them — written apart from the server's
+        own parsing (normalize.extract_refs, edits.referenced_pages), so a test
+        of the server's blacklist check cannot pass by sharing its blind spots:
+        innermost links, tags without trailing punctuation, property names
+        (unless built in) and property values."""
         if not b.logseq_refs:
             return set()
-        pages, tags, _ = extract_refs(b.content)
-        return {canon_page_name(x) for x in pages + tags}
+        names = set(_LINK_RE.findall(b.content))
+        for bracketed, word in _TAG_RE.findall(b.content):
+            names.add(bracketed or word.rstrip(".,;:!?"))
+        for line in b.content.split("\n"):
+            m = _FAKE_PROP_RE.match(line)
+            if not m or m.group(1).lower() in _HIDDEN:
+                continue
+            if m.group(1).lower() not in _EDITABLE:
+                names.add(m.group(1))
+            for value in (m.group(2) or "").split(","):
+                names.add(value.strip().lstrip("#").strip("[]").strip())
+        return {canon_page_name(x) for x in names if x.strip()}
 
     def _path_refs(self, b: Block) -> set[str]:
         names = set(self._refs(b)) | {canon_page_name(self.pages[b.page].name)}
@@ -152,7 +183,77 @@ class FakeLogseq:
             return self._api_block(b, bool(opts.get("includeChildren"))) if b else None
         if method == "logseq.DB.datascriptQuery":
             return self._query(args[0])
+        if method in ("logseq.Editor.appendBlockInPage", "logseq.Editor.updateBlock",
+                      "logseq.Editor.createPage"):
+            self.writes.append((method, args))
+            return getattr(self, "_" + method.rsplit(".", 1)[1])(*args)
         raise AssertionError(f"unexpected call {method}")
+
+    # -- writes ---------------------------------------------------------------
+
+    def _appendBlockInPage(self, target: str, content: str, opts: Optional[dict] = None) -> Any:
+        opts = opts or {}
+        custom = opts.get("customUUID")
+        if custom and self._by_uuid(custom):
+            return {"error": f"Custom block UUID already exists ({custom})."}
+        parent_block = self._by_uuid(target)
+        if parent_block is None:
+            page = self._page_by_name(target)
+            if page is None:  # Logseq creates the page (with an empty first block)
+                page = self.pages[self.page(target)]
+                self.block(page.id, "")
+        new_uuid = custom or str(uuidlib.uuid4())
+        text = f"{content}\nid:: {new_uuid}" if custom else content
+        if self.drop_writes:
+            return {"uuid": new_uuid, "content": text}
+        self._next += 1
+        bid = self._next
+        if parent_block is not None:
+            b = Block(bid, new_uuid, text, parent_block.page, parent_block.id)
+            parent_block.children.append(bid)
+        else:
+            b = Block(bid, new_uuid, text, page.id, page.id)
+            self.top[page.id].append(bid)
+        self.blocks[bid] = b
+        return self._api_block(b, False)
+
+    def _updateBlock(self, uuid: str, content: str, opts: Optional[dict] = None) -> Any:
+        b = self._by_uuid(uuid)
+        if b is None:
+            return {"error": f"block {uuid} does not exist"}
+        old_id = re.search(r"^id:: .*$", b.content, re.M)
+        if old_id and not re.search(r"^id:: ", content, re.M):
+            content = f"{content}\n{old_id.group(0)}"
+        old_log = re.search(r"^:LOGBOOK:\n(?:.*\n)*?:END:$", b.content, re.M)
+        if old_log and ":LOGBOOK:" not in content:
+            content = f"{content}\n{old_log.group(0)}"
+        if not self.drop_writes:
+            b.content = content
+        return None
+
+    def _createPage(self, name: str, properties: Optional[dict] = None,
+                    opts: Optional[dict] = None) -> Any:
+        existing = self._page_by_name(name)
+        if existing:
+            return self._api_page(existing)
+        day = None
+        if (opts or {}).get("journal"):
+            plain = re.sub(r"(\d+)(st|nd|rd|th)", r"\1", name)
+            day = int(datetime.datetime.strptime(plain, "%b %d, %Y").strftime("%Y%m%d"))
+        if self.drop_writes:
+            return None
+        return self._api_page(self.pages[self.page(name, journal_day=day)])
+
+    def block_by_uuid(self, uuid: str) -> Optional[Block]:
+        return self._by_uuid(uuid)
+
+    def children_of(self, uuid: str) -> list[str]:
+        b = self._by_uuid(uuid)
+        return [self.blocks[c].content for c in b.children] if b else []
+
+    def page_contents(self, name: str) -> list[str]:
+        p = self._page_by_name(name)
+        return [self.blocks[i].content for i in self.top[p.id]] if p else []
 
     def _query(self, dq: str) -> list:
         m = re.search(r"\[\(str \?u\) \?s\] \[\(contains\? #\{([^}]*)\} \?s\)\]", dq)
