@@ -1,18 +1,28 @@
-"""`kvali` — manage the App API's devices on the server.
+"""`kvali` — pair and manage the App API's devices on the server.
 
+    kvali pair --name NAME [--platform P] [--ttl S] [--url URL] [--no-key]
+                                     print a one-time pairing link and its QR
     kvali devices                    list devices
     kvali devices add NAME           add a device; prints its token once
-    kvali devices revoke ID          revoke a device's token
+    kvali devices revoke ID          revoke a device's token (and its tailnet node)
     kvali audit [-n N]               the last N writes from the app (default 50)
 
 Run it where the server runs, with the same `LOGSEQ_MCP_STATE_DIR` (in Docker:
 `docker exec <container> uv run --no-dev kvali devices`). There is no revoke
 endpoint on purpose: a stolen phone must not be able to revoke the other devices.
 
+`pair` prints `kvali://pair?v=1&url=…&code=…&key=…` and a QR of it on stdout:
+a one-time code the app exchanges for a token (`POST /app/v1/pair`) and a
+one-time Tailscale auth key for the phone's node, minted through the OAuth
+client in `KVALI_TS_CLIENT_ID` / `KVALI_TS_CLIENT_SECRET` with the tag from
+`[app] tailscale_tag`. `--no-key` leaves the key out (the phone is already in
+the tailnet). The URL is `--url` or `[app] public_url` from the config
+(`LOGSEQ_MCP_CONFIG`). `revoke` also removes the phone's node when it can: an
+OAuth client is set and the phone sent its tailnet address when it paired.
+
 `add` is for development and manual setups; phones normally get their token by
-pairing (`kvali pair`, a later step). It prints the token alone on stdout and
-everything else on stderr, so `kvali devices add NAME > token.txt` captures
-just the token.
+pairing. It prints the token alone on stdout and everything else on stderr, so
+`kvali devices add NAME > token.txt` captures just the token.
 
 The state file must already exist (the server creates it when started with the
 App API on): a fresh file at a wrong path would hand out tokens the running
@@ -23,12 +33,38 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import os
 import sys
+from pathlib import Path
 from typing import Optional, Sequence
+from urllib.parse import quote, urlsplit
 
+import segno
 from dotenv import load_dotenv
 
-from .devices import Device, DeviceStore, StateError, WriteRecord, default_state_dir
+from ..config import AppCfg, ConfigError, default_config_path, load_config
+from . import tailscale
+from .devices import (
+    PAIR_TTL_MAX,
+    PAIR_TTL_MIN,
+    Device,
+    DeviceStore,
+    StateError,
+    WriteRecord,
+    check_device,
+    default_state_dir,
+)
+from .tailscale import TailscaleError
+
+PAIR_SCHEME = "kvali://pair"
+PAIR_VERSION = 1
+MANUAL_NODE_HINT = (
+    "The phone stays a node of your tailnet until you remove it (admin console → Machines)."
+)
+
+
+class Failed(Exception):
+    """A command failed; the message is for the owner."""
 
 
 def _local(stamp: Optional[str]) -> str:
@@ -68,15 +104,158 @@ def _print_writes(writes: list[WriteRecord]) -> None:
         print("  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip())
 
 
+def _app_config() -> AppCfg:
+    path = Path(os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path())
+    try:
+        return load_config(path).app
+    except ConfigError as exc:
+        raise Failed(str(exc)) from exc
+
+
+def public_url(value: str) -> str:
+    """The server's public address as `https://host[:port]`: a bare host gets
+    `https://`, a trailing slash goes; a path, query or other scheme is an error."""
+    raw = value.strip()
+    if not raw:
+        raise Failed(
+            "no public URL: pass --url https://<server>.<tailnet>.ts.net or set "
+            "[app] public_url in the config (LOGSEQ_MCP_CONFIG)"
+        )
+    parts = urlsplit(raw if "://" in raw else f"https://{raw}")
+    try:
+        parts.port  # noqa: B018 - raises on a bad port
+    except ValueError:
+        raise Failed(f"public URL {value!r} has a bad port") from None
+    if parts.scheme.lower() != "https":
+        raise Failed(
+            f"public URL {value!r} must be https:// (the app reaches the server "
+            "through tailscale serve)"
+        )
+    if not parts.hostname or "@" in parts.netloc:
+        raise Failed(f"public URL {value!r} has no host")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise Failed(
+            f"public URL {value!r} must be the server's address alone, e.g. "
+            "https://server.example.ts.net (the app adds /app/v1)"
+        )
+    return f"https://{parts.netloc.lower()}"
+
+
+def pair_link(url: str, code: str, key: Optional[str]) -> str:
+    link = f"{PAIR_SCHEME}?v={PAIR_VERSION}&url={quote(url, safe='')}&code={quote(code, safe='')}"
+    if key is not None:
+        link += f"&key={quote(key, safe='')}"
+    return link
+
+
+def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
+    try:
+        name, platform = check_device(args.name, args.platform)
+    except StateError as exc:
+        raise Failed(str(exc)) from exc
+    if not PAIR_TTL_MIN <= args.ttl <= PAIR_TTL_MAX:
+        raise Failed(f"--ttl must be {PAIR_TTL_MIN}–{PAIR_TTL_MAX} seconds")
+    app = _app_config()
+    url = public_url(args.url if args.url is not None else app.public_url)
+
+    key = key_id = None
+    if not args.no_key:
+        client = tailscale.from_env()
+        if client is None:
+            raise Failed(
+                f"no Tailscale OAuth client: set {tailscale.ENV_CLIENT_ID} and "
+                f"{tailscale.ENV_CLIENT_SECRET} (scope auth_keys, allowed {app.tailscale_tag}) "
+                "to put a one-time auth key in the QR, or pass --no-key if the phone "
+                "is already in your tailnet (the Tailscale app)"
+            )
+        with client:
+            try:
+                key, key_id = client.create_auth_key(app.tailscale_tag, args.ttl)
+            except TailscaleError as exc:
+                raise Failed(str(exc)) from exc
+
+    pairing, code = store.add_pairing(name, platform, ttl=args.ttl, ts_key_id=key_id)
+    link = pair_link(url, code, key)
+    joins = " and joins your tailnet" if key is not None else ""
+    print(
+        f"Pairing {pairing.name!r} ({pairing.platform}) with {url}, valid until "
+        f"{_local(pairing.expires_at)} local time.\n"
+        f"The link and QR below are a secret, valid once until then: whoever scans "
+        f"them first gets an owner token{joins}.",
+        file=sys.stderr,
+    )
+    print(link)
+    segno.make(link, error="m").terminal(out=sys.stdout, compact=True)
+    return 0
+
+
+def _revoke(store: DeviceStore, device_id: str) -> int:
+    """Revoke the token first; then, if possible, remove the phone's node.
+    A Tailscale failure leaves the token revoked and says so."""
+    device = store.revoke(device_id)
+    if device is None:
+        raise Failed(f"no device {device_id!r} (see `kvali devices`)")
+    print(
+        f"Revoked {device.id} {device.name!r} at {_local(device.revoked_at)}: its token "
+        "no longer works."
+    )
+    pairing = store.pairing_for_device(device.id)
+    ip = pairing.tailnet_ip if pairing else None
+    client = tailscale.from_env() if ip else None
+    if client is None:
+        why = (
+            "(its tailnet address is unknown: it was not paired, or the app did not send it)"
+            if not ip
+            else f"(set {tailscale.ENV_CLIENT_ID} and {tailscale.ENV_CLIENT_SECRET} to have "
+            "revoke remove it)"
+        )
+        print(f"{MANUAL_NODE_HINT} {why}")
+        return 0
+    with client:
+        try:
+            tag = _app_config().tailscale_tag
+            name = client.remove_node(ip, tag)
+        except (Failed, TailscaleError) as exc:
+            print(
+                f"kvali: the token is revoked, but its tailnet node was not removed: {exc}\n"
+                f"{MANUAL_NODE_HINT}",
+                file=sys.stderr,
+            )
+            return 1
+    if name is None:
+        print(
+            f"No node with {ip} and {tag} in the tailnet (already removed?); "
+            "nothing else was touched."
+        )
+    else:
+        print(f"Removed its tailnet node {name} ({ip}, {tag}).")
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="kvali", description="Manage App API devices (logseq-mcp)."
+        prog="kvali", description="Pair and manage App API devices (logseq-mcp)."
     )
     parser.add_argument(
         "--state-dir",
         help="server state directory (default: LOGSEQ_MCP_STATE_DIR, else ~/.local/state/logseq-mcp)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+
+    pair = commands.add_parser("pair", help="print a one-time pairing link and QR for a phone")
+    pair.add_argument("--name", required=True, help='the device name, e.g. "iPhone"')
+    pair.add_argument("--platform", default="ios", help="default: ios")
+    pair.add_argument(
+        "--ttl", type=int, default=600,
+        help=f"seconds the link stays valid, {PAIR_TTL_MIN}–{PAIR_TTL_MAX} (default 600)",
+    )
+    pair.add_argument(
+        "--url", help="the server's public URL (default: [app] public_url in the config)"
+    )
+    pair.add_argument(
+        "--no-key", action="store_true",
+        help="no Tailscale auth key in the link: the phone is already in the tailnet",
+    )
 
     devices = commands.add_parser("devices", help="list, add or revoke devices")
     actions = devices.add_subparsers(dest="action")
@@ -102,8 +281,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     print(f"state: {store.path}", file=sys.stderr)
 
-    action = "audit" if args.command == "audit" else (args.action or "list")
+    action = args.command if args.command in ("audit", "pair") else (args.action or "list")
     try:
+        if action == "pair":
+            return _pair(store, args)
         if action == "audit":
             _print_writes(store.recent_writes(args.limit))
             return 0
@@ -120,18 +301,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             print(token)
             return 0
-        # revoke
-        device = store.revoke(args.id)
-        if device is None:
-            print(f"kvali: no device {args.id!r} (see `kvali devices`)", file=sys.stderr)
-            return 1
-        print(
-            f"Revoked {device.id} {device.name!r} at {_local(device.revoked_at)}: its token "
-            "no longer works.\nThe phone stays a node of your tailnet until you remove it "
-            "(admin console → Machines); once pairing lands, revoke will do that too.",
-        )
-        return 0
-    except StateError as exc:
+        return _revoke(store, args.id)
+    except (StateError, Failed) as exc:
         print(f"kvali: {exc}", file=sys.stderr)
         return 1
 

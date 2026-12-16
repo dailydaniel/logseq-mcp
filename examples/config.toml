@@ -53,6 +53,12 @@ exclude = ["archive"]
 agent_namespace = "_agents"
 agent_exclude = []
 
+# App API pairing (`kvali pair`, `kvali devices revoke`). The OAuth client for
+# Tailscale comes from KVALI_TS_CLIENT_ID / KVALI_TS_CLIENT_SECRET, never from here.
+# [app]
+# public_url = "https://server.example.ts.net"   # the tailscale serve address
+# tailscale_tag = "tag:kvali-app"                # the phone's node tag (default)
+
 # --- custom queries ---
 
 # advanced query as a self-contained EDN map (its own :rules and :inputs)

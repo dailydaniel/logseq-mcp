@@ -14,7 +14,7 @@ from __future__ import annotations
 import contextlib
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -117,6 +117,18 @@ class WorklogCfg(_Section):
     agent_exclude: list[str] = Field(default_factory=list)
 
 
+class AppCfg(_Section):
+    """The App API's pairing settings, read by `kvali pair` and `kvali devices revoke`.
+
+    `public_url` is the server's address as the phone reaches it (the
+    `tailscale serve` HTTPS name); `tailscale_tag` is the tag the phone's node
+    gets from its one-time auth key, and the only tag revoke ever removes.
+    """
+
+    public_url: str = ""
+    tailscale_tag: str = Field(default="tag:kvali-app", pattern=r"^tag:[A-Za-z][A-Za-z0-9-]*$")
+
+
 class QueryCfg(_Section):
     description: str = ""
     file: Optional[str] = None
@@ -140,6 +152,7 @@ class _RawConfig(_Section):
     tasks: TasksCfg = Field(default_factory=TasksCfg)
     audit_log: Optional[AuditLogCfg] = None
     worklog: Optional[WorklogCfg] = None
+    app: AppCfg = Field(default_factory=AppCfg)
     queries: dict[str, QueryCfg] = Field(default_factory=dict)
 
 
@@ -173,6 +186,7 @@ class AppConfig:
     worklog: Optional[WorklogCfg]
     queries: dict[str, CompiledQuery]
     config_dir: Optional[Path]
+    app: AppCfg = field(default_factory=AppCfg)
 
 
 # ---------------------------------------------------------------------------
@@ -357,4 +371,5 @@ def load_config(path: Optional[Path]) -> AppConfig:
         worklog=raw.worklog,
         queries=queries,
         config_dir=base_dir,
+        app=raw.app,
     )

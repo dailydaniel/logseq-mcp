@@ -1,8 +1,9 @@
 # App API v1 (REST for the Kvali iOS app)
 
-**Status: design contract, partly implemented** (steps 2–4 of §7: the
-listener, device tokens, `kvali devices`, `GET /meta`, the read endpoints and
-the owner's writes). It describes the REST layer
+**Status: design contract, partly implemented** (steps 2–4 of §7 and
+pairing from step 5: the listener, device tokens, `kvali devices`, `kvali pair`,
+`POST /pair`, `GET /meta`, the read endpoints and the owner's writes; server
+0.16.0). It describes the REST layer
 next to the MCP endpoint so a native phone app (Kvali) can read and edit the
 graph. Implementation lands in small steps, each in its own PR; this file
 changes with them.
@@ -33,13 +34,24 @@ Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
 
 The app is its own tailnet node (TailscaleKit inside the app, no system VPN).
 
-`kvali pair` (the `kvali` command ships with this package; `pair` is step 5):
-1. Mints a one-off, pre-approved, 10-minute node auth key tagged
-   `tag:kvali-app` through a Tailscale OAuth client. The OAuth client has only
-   the scopes it needs (auth keys, devices); its secret lives next to the
-   server's other secrets, never in the repo or in config.
-2. Creates a one-off pairing code: 128 random bits, valid 10 minutes.
-3. Prints a QR code: `kvali://pair?v=1&url=<server-url>&code=<code>&ts=<node-key>`.
+`kvali pair --name NAME [--platform ios] [--ttl 600] [--url URL] [--no-key]`
+(the `kvali` command ships with this package; run it where the server runs):
+1. Mints a one-time, pre-approved, non-ephemeral node auth key tagged
+   `[app] tailscale_tag` (default `tag:kvali-app`), valid `--ttl` seconds
+   (60–3600, default 600), through a Tailscale OAuth client. The client has
+   only the scopes it needs (`auth_keys`, `devices:core`) and may use that tag;
+   its id and secret come from the environment (`KVALI_TS_CLIENT_ID`,
+   `KVALI_TS_CLIENT_SECRET`), never from the repo or config. `--no-key` skips
+   this step, for a phone already in the tailnet through the Tailscale app.
+2. Creates a one-time pairing code: 128 random bits, valid as long as the key.
+   The server stores only its SHA-256, with the device name, platform, expiry
+   and, once used, the device it made.
+3. Prints on stdout the link and a QR of it:
+   `kvali://pair?v=1&url=<server-url>&code=<code>&key=<auth-key>`. Values are
+   URL-encoded; `key` is absent with `--no-key`. `url` is the server's address
+   alone (`https://<host>.<tailnet>.ts.net`, from `--url` or
+   `[app] public_url`); the app adds `/app/v1`. `v` is the link format's
+   version. The device name and the expiry (local time) go to stderr.
 4. The app shows a confirmation screen (server URL, tailnet name, "Connect").
    Without it, a foreign QR could silently bind the phone to someone else's
    server.
@@ -50,9 +62,27 @@ The app is its own tailnet node (TailscaleKit inside the app, no system VPN).
 
 Both secrets in the QR are single-use and short-lived.
 
+**`POST /app/v1/pair`** is the only call without a device token (only `POST`:
+any other method on that path still needs one). Body
+`{code, platform?, tailnet_ip?}`, checked like every body (unknown fields,
+wrong types → 400). A valid code — known, unused, not expired — creates an
+`owner` device named as in `kvali pair` and marks the code used, in one
+transaction (two exchanges of one code cannot both win) →
+`201 {token, device: {id, name, role, platform}}`. `platform` overrides the
+one given to `kvali pair`. `tailnet_ip` is the phone's tailnet address
+(IPv4 or IPv6; anything else is a 400); the server keeps it so revoke can
+remove the node. An unknown, expired or used code all answer the same
+`410 pair_code_invalid`. After 10 failed exchanges within 10 minutes every
+exchange answers `429 rate_limited` (with `Retry-After`) until the oldest of
+them is 10 minutes old; the count lives in the server process's memory and a
+restart clears it.
+
 Revocation is server-side only: `kvali devices` lists devices,
-`kvali devices revoke <id>` kills the token and (from step 5, through the
-OAuth client) removes the app's node from the tailnet; until then the node is
+`kvali devices revoke <id>` kills the token at once, then removes the phone's
+node from the tailnet when it can: the OAuth client is set and the phone sent
+its `tailnet_ip`. It removes only the node that has that address **and** the
+app's tag, and nothing if several match. Otherwise, or when Tailscale fails
+(the token stays revoked; the command says so and exits 1), the node is
 removed by hand in the admin console. There is no revoke endpoint: a stolen
 phone must not be able to revoke the other devices.
 
@@ -92,7 +122,7 @@ setups. It prints the token once, alone on stdout.
   and times the app sends (journal `date`/`time`) are the owner's wall clock
   and are taken as is. Card properties keep Logseq's own format (§6).
 - `Authorization: Bearer <device token>` on every call except `POST /pair`.
-  The token is checked before routing: without one, every path answers 401,
+  The token is checked before routing: without one, every other request answers 401,
   so a stranger cannot map the API.
 - **One write at a time.** A single lock covers all writes (REST and the MCP
   write tools), from the first check to the read-back. After writing, the
@@ -139,9 +169,10 @@ setups. It prints the token once, alone on stdout.
 | 404 | `not_found` | no such page/block, or hidden by the blacklist |
 | 409 | `conflict` | `base` or expected marker differs (`current` = the block now); card reviewed elsewhere meanwhile (`current` = the card now) |
 | 405 | `method_not_allowed` | known path, wrong method |
-| 410 | `code_expired` | pairing code expired or used |
+| 410 | `pair_code_invalid` | pairing code unknown, expired or used (one answer for all three) |
 | 422 | `client_id_reused` | same `client_id`, different content |
 | 422 | `unsupported` | e.g. moving the date of a repeating task (`.+1w`) — not in v1 |
+| 429 | `rate_limited` | too many failed pairing attempts (§2) |
 | 500 | `internal_error` | a server bug; details only in the server log |
 | 502 | `backend_error` | Logseq returned an error |
 | 503 | `backend_down` | Logseq is unreachable |
@@ -205,7 +236,7 @@ refs are left out; the app shows a placeholder for them.
 | Call | Does |
 | --- | --- |
 | `GET /app/v1/meta` | `{api: 1, server: "<version>", timezone, today}` |
-| `POST /app/v1/pair` | no token. `{code, device_name, platform}` → `{token, device}` |
+| `POST /app/v1/pair` | no token. `{code, platform?, tailnet_ip?}` → 201 `{token, device: {id, name, role, platform}}`; 410, 429 (§2) |
 
 ### Read
 
@@ -376,4 +407,4 @@ Each step is its own PR with tests:
    SQLite, `kvali devices`.
 3. Read endpoints.
 4. Writes: lock, read-back, blacklist on writes, idempotency.
-5. `kvali pair`, agents overview, cards.
+5. `kvali pair` and `POST /pair` (done), agents overview, cards.

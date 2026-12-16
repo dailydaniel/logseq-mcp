@@ -137,6 +137,7 @@ full annotated example.
 | `[tasks]` | `allow_status_change` — gate for `set_task_status`; `journal_tags` — tag roots `add_journal_tasks` may add tasks under (e.g. `["_study", "_work"]`; empty = off) |
 | `[audit_log]` | `enabled` — log writes to today's journal |
 | `[worklog]` | `enabled`, `namespace`, `root_block`, `exclude`, `agent_namespace`, `agent_exclude` — the worklog channel |
+| `[app]` | `public_url`, `tailscale_tag` (default `tag:kvali-app`) — for `kvali pair` (App API) |
 | `[queries.<name>]` | a named query: `file`/inline `query`, `register_as_tool`, … |
 
 Secrets and the API URL stay in the environment, never in this file.
@@ -180,7 +181,8 @@ distinct secret from `LOGSEQ_API_TOKEN`:
 An optional second listener serves a REST API for a native phone app, with
 its own per-device tokens (an MCP token is not valid there, nor a device token
 on `/mcp`). Contract and roadmap: [`docs/app-api-v1.md`](docs/app-api-v1.md).
-So far: the listener, device tokens, `GET /app/v1/meta`, the read endpoints
+So far: the listener, device tokens, pairing (`kvali pair`, `POST /app/v1/pair`),
+`GET /app/v1/meta`, the read endpoints
 (`today`, `pages/{name}`, `blocks/{uuid}`, `search`, `tasks`) and the owner's
 writes (`POST journal`, `POST blocks`, `PATCH blocks/{uuid}`, `PATCH tasks/{uuid}`),
 behind the same blacklist as the MCP tools. Writes from the app and from MCP
@@ -191,17 +193,36 @@ retry; they add no journal lines (`kvali audit` lists them, without content).
 ```bash
 mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001
 # App API: http://127.0.0.1:8001/app/v1 — put `tailscale serve` in front
-kvali devices add "iPhone"    # prints the device token once
+kvali pair --name "iPhone"    # prints a one-time link + QR for the app (valid 10 min)
+kvali pair --name "iPhone" --no-key   # the phone is already in the tailnet
 kvali devices                 # list
-kvali devices revoke <id>     # the token stops working at once
+kvali devices revoke <id>     # the token stops working at once; the phone's node is removed
+kvali devices add "iPhone"    # by hand, for development: prints a device token once
 kvali audit                   # the latest writes from the app: device, call, block, status
 ```
 
+`kvali pair` prints `kvali://pair?v=1&url=…&code=…&key=…` and its QR. The code
+is single-use, stored hashed, and the app exchanges it for a device token;
+`key` is a one-time, pre-approved Tailscale auth key tagged for the app. It is
+minted through a Tailscale OAuth client (scopes `auth_keys` and `devices:core`,
+allowed the app's tag) from `KVALI_TS_CLIENT_ID` and `KVALI_TS_CLIENT_SECRET`;
+`--no-key` needs neither. `revoke` uses the same client to remove the phone's
+node (only the one with the phone's address and the app's tag); without it,
+remove the node in the admin console. The server's public URL and the tag come
+from the config (or `--url`):
+
+```toml
+[app]
+public_url = "https://server.example.ts.net"   # the tailscale serve address
+tailscale_tag = "tag:kvali-app"                # default
+```
+
 Env vars: `LOGSEQ_MCP_APP_PORT` (off when unset), `LOGSEQ_MCP_APP_HOST`
-(default `127.0.0.1`), `LOGSEQ_MCP_STATE_DIR` (devices and the write audit live
-in `state.sqlite3` there; default `~/.local/state/logseq-mcp`). The server
-creates the state file on start; `kvali` uses the same variable and refuses to
-run where no state file exists, so it never mints tokens the server can't see.
+(default `127.0.0.1`), `LOGSEQ_MCP_STATE_DIR` (devices, pairing codes and the
+write audit live in `state.sqlite3` there; default `~/.local/state/logseq-mcp`).
+The server creates the state file on start; `kvali` uses the same variable and
+refuses to run where no state file exists, so it never mints tokens the server
+can't see.
 
 ## Docker
 
@@ -245,7 +266,9 @@ docker run -d --name logseq-mcp --restart unless-stopped -p 8000:8000 \
   -p 127.0.0.1:8001:8001 -v /path/to/state-dir:/state`. `0.0.0.0` is inside the
   container only; the host publishes it on `127.0.0.1`. Without the `/state`
   volume, device tokens are lost when the container is recreated. Manage
-  devices with `docker exec <container> uv run --no-dev kvali devices`.
+  devices with `docker exec <container> uv run --no-dev kvali devices`; for
+  `kvali pair`, give the container `-e KVALI_TS_CLIENT_ID -e KVALI_TS_CLIENT_SECRET`
+  (or pass them to `docker exec -e`).
 
 The container serves Streamable HTTP on port 8000 and talks to a Logseq running
 on the **host**. On Docker Desktop (macOS/Windows) the default
