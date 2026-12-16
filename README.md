@@ -207,8 +207,10 @@ is single-use, stored hashed, and the app exchanges it for a device token;
 minted through a Tailscale OAuth client (scopes `auth_keys` and `devices:core`,
 allowed the app's tag) from `KVALI_TS_CLIENT_ID` and `KVALI_TS_CLIENT_SECRET`;
 `--no-key` needs neither. `revoke` uses the same client to remove the phone's
-node (only the one with the phone's address and the app's tag); without it,
-remove the node in the admin console. The server's public URL and the tag come
+node (only the one with the phone's address and the app's tag, and not while
+another active device was paired from that address); without it, remove the
+node in the admin console. A phone re-pairs from the same address only after
+its old device is revoked. The server's public URL and the tag come
 from the config (or `--url`):
 
 ```toml

@@ -64,26 +64,33 @@ Both secrets in the QR are single-use and short-lived.
 
 **`POST /app/v1/pair`** is the only call without a device token (only `POST`:
 any other method on that path still needs one). Body
-`{code, platform?, tailnet_ip?}`, checked like every body (unknown fields,
-wrong types → 400). A valid code — known, unused, not expired — creates an
-`owner` device named as in `kvali pair` and marks the code used, in one
-transaction (two exchanges of one code cannot both win) →
+`{code, platform?, tailnet_ip?}`, at most 1 KiB, checked like every body
+(unknown fields, wrong types, too large → 400). A valid code — known, unused,
+not expired — creates an `owner` device named as in `kvali pair` and marks the
+code used, in one transaction (two exchanges of one code cannot both win) →
 `201 {token, device: {id, name, role, platform}}`. `platform` overrides the
 one given to `kvali pair`. `tailnet_ip` is the phone's tailnet address
 (IPv4 or IPv6; anything else is a 400); the server keeps it so revoke can
-remove the node. An unknown, expired or used code all answer the same
-`410 pair_code_invalid`. After 10 failed exchanges within 10 minutes every
-exchange answers `429 rate_limited` (with `Retry-After`) until the oldest of
-them is 10 minutes old; the count lives in the server process's memory and a
-restart clears it.
+remove the node. An address an active (not revoked) device was paired from is
+refused with `400 tailnet_ip_taken` and the code stays unused: revoke the old
+device first. An unknown, expired or used code all answer the same
+`410 pair_code_invalid`. The code is checked first, so a valid one always
+works; after 10 failed exchanges within 10 minutes, further failed ones answer
+`429 rate_limited` (with `Retry-After`) instead of 410 until the oldest of
+those 10 is 10 minutes old (429s do not count). This does not slow guessing
+(the 128-bit code is what makes guessing hopeless); it marks a flood, and a
+flood cannot lock the owner out. The count lives in the server process's
+memory; a restart clears it.
 
 Revocation is server-side only: `kvali devices` lists devices,
 `kvali devices revoke <id>` kills the token at once, then removes the phone's
 node from the tailnet when it can: the OAuth client is set and the phone sent
 its `tailnet_ip`. It removes only the node that has that address **and** the
-app's tag, and nothing if several match. Otherwise, or when Tailscale fails
-(the token stays revoked; the command says so and exits 1), the node is
-removed by hand in the admin console. There is no revoke endpoint: a stolen
+app's tag, and nothing if several match. It leaves the node alone if another
+active device was paired from the same address (the phone was re-paired), so
+revoking an old device never cuts off the new one. Otherwise, or when
+Tailscale fails (the token stays revoked; the command says so and exits 1),
+the node is removed by hand in the admin console. There is no revoke endpoint: a stolen
 phone must not be able to revoke the other devices.
 
 `kvali devices add <name>` mints a token by hand, for development and manual
@@ -165,6 +172,7 @@ setups. It prints the token once, alone on stdout.
 | HTTP | `code` | When |
 | --- | --- | --- |
 | 400 | `bad_request` | invalid fields |
+| 400 | `tailnet_ip_taken` | pairing: an active device was paired from that tailnet address (§2) |
 | 401 | `unauthorized` | missing, unknown or revoked token |
 | 404 | `not_found` | no such page/block, or hidden by the blacklist |
 | 409 | `conflict` | `base` or expected marker differs (`current` = the block now); card reviewed elsewhere meanwhile (`current` = the card now) |
@@ -236,7 +244,7 @@ refs are left out; the app shows a placeholder for them.
 | Call | Does |
 | --- | --- |
 | `GET /app/v1/meta` | `{api: 1, server: "<version>", timezone, today}` |
-| `POST /app/v1/pair` | no token. `{code, platform?, tailnet_ip?}` → 201 `{token, device: {id, name, role, platform}}`; 410, 429 (§2) |
+| `POST /app/v1/pair` | no token. `{code, platform?, tailnet_ip?}` (≤ 1 KiB) → 201 `{token, device: {id, name, role, platform}}`; 400 `tailnet_ip_taken`, 410, 429 (§2) |
 
 ### Read
 

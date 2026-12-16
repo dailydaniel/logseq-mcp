@@ -212,6 +212,11 @@ class _Lost(Exception):
     """Another exchange used the pairing code first."""
 
 
+class TailnetIpTaken(Exception):
+    """A valid pairing code came with a tailnet address that an active device
+    already holds. Nothing was written; the code is still unused."""
+
+
 _T = TypeVar("_T")
 
 
@@ -429,7 +434,11 @@ class DeviceStore:
     ) -> Optional[tuple[Device, str]]:
         """Exchange a pairing code for a new owner device and its token, in one
         transaction. None if the code is unknown, expired or already used (the
-        caller cannot tell which). `platform` overrides the pairing's."""
+        caller cannot tell which). `platform` overrides the pairing's.
+
+        `tailnet_ip` (canonical form) is refused with TailnetIpTaken, the code
+        left unused, if an active device was paired from that address: revoke
+        would otherwise take one node for two devices."""
         if not code or len(code) > _CODE_MAX:
             return None
         if platform is not None:
@@ -445,6 +454,8 @@ class DeviceStore:
                 if row is None:
                     return None
                 pairing_id, name, paired_platform = row
+                if tailnet_ip and self._ip_holders(conn, tailnet_ip):
+                    raise TailnetIpTaken(tailnet_ip)
                 device, token = self._insert_device(
                     conn, name, platform or paired_platform, "owner"
                 )
@@ -458,6 +469,22 @@ class DeviceStore:
         except _Lost:
             return None
         return device, token
+
+    @staticmethod
+    def _ip_holders(conn: sqlite3.Connection, tailnet_ip: str) -> list[Device]:
+        rows = conn.execute(
+            "SELECT DISTINCT d.id, d.name, d.platform, d.role, d.created_at, d.last_seen_at,"
+            " d.revoked_at FROM devices d JOIN pairings p ON p.device_id = d.id"
+            " WHERE p.tailnet_ip = ? AND d.revoked_at IS NULL ORDER BY d.created_at, d.id",
+            (tailnet_ip,),
+        ).fetchall()
+        return [_device(r) for r in rows]
+
+    @_state_errors
+    def active_devices_with_ip(self, tailnet_ip: str) -> list[Device]:
+        """Active (not revoked) devices paired from this tailnet address."""
+        with self._connect() as conn:
+            return self._ip_holders(conn, tailnet_ip)
 
     @_state_errors
     def pairing_for_device(self, device_id: str) -> Optional[Pairing]:

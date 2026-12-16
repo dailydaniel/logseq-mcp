@@ -18,7 +18,8 @@ client in `KVALI_TS_CLIENT_ID` / `KVALI_TS_CLIENT_SECRET` with the tag from
 `[app] tailscale_tag`. `--no-key` leaves the key out (the phone is already in
 the tailnet). The URL is `--url` or `[app] public_url` from the config
 (`LOGSEQ_MCP_CONFIG`). `revoke` also removes the phone's node when it can: an
-OAuth client is set and the phone sent its tailnet address when it paired.
+OAuth client is set, the phone sent its tailnet address when it paired, and no
+other active device was paired from that address.
 
 `add` is for development and manual setups; phones normally get their token by
 pairing. It prints the token alone on stdout and everything else on stderr, so
@@ -158,8 +159,10 @@ def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
     app = _app_config()
     url = public_url(args.url if args.url is not None else app.public_url)
 
-    key = key_id = None
-    if not args.no_key:
+    if args.no_key:
+        pairing, code = store.add_pairing(name, platform, ttl=args.ttl)
+        key = None
+    else:
         client = tailscale.from_env()
         if client is None:
             raise Failed(
@@ -173,8 +176,12 @@ def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
                 key, key_id = client.create_auth_key(app.tailscale_tag, args.ttl)
             except TailscaleError as exc:
                 raise Failed(str(exc)) from exc
-
-    pairing, code = store.add_pairing(name, platform, ttl=args.ttl, ts_key_id=key_id)
+            try:
+                pairing, code = store.add_pairing(name, platform, ttl=args.ttl, ts_key_id=key_id)
+            except StateError:
+                # The key was never shown; don't leave it valid. Best-effort.
+                client.delete_auth_key(key_id)
+                raise
     link = pair_link(url, code, key)
     joins = " and joins your tailnet" if key is not None else ""
     print(
@@ -201,6 +208,14 @@ def _revoke(store: DeviceStore, device_id: str) -> int:
     )
     pairing = store.pairing_for_device(device.id)
     ip = pairing.tailnet_ip if pairing else None
+    others = [d for d in store.active_devices_with_ip(ip) if d.id != device.id] if ip else []
+    if others:
+        names = ", ".join(f"{d.id} {d.name!r}" for d in others)
+        print(
+            f"Its tailnet node ({ip}) was left alone: active device {names} was paired "
+            "from the same address. Revoke that one too to remove the node."
+        )
+        return 0
     client = tailscale.from_env() if ip else None
     if client is None:
         why = (

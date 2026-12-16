@@ -172,6 +172,18 @@ class Tailscale:
             raise TailscaleError(f"{what}: the answer has no key id")
         return key.strip(), key_id.strip()
 
+    def delete_auth_key(self, key_id: str) -> bool:
+        """Delete an auth key; best-effort: True if Tailscale confirmed it,
+        False on any failure (never raises)."""
+        try:
+            self._call(
+                "deleting the auth key", "DELETE", f"/tailnet/-/keys/{quote(key_id, safe='')}",
+                ok=(200, 204), headers=self._auth(),
+            )
+        except TailscaleError:
+            return False
+        return True
+
     def find_node(self, ip: str, tag: str) -> Optional[dict]:
         """The one node that has address `ip` AND tag `tag`, as {id, name};
         None if there is none. Several such nodes are an error: none is chosen."""

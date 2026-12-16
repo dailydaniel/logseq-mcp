@@ -54,6 +54,8 @@ class FakeTailscale:
         if request.method == "DELETE" and request.url.path.startswith("/api/v2/device/"):
             self.deleted.append(request.url.path.rsplit("/", 1)[1])
             return httpx.Response(200)
+        if request.method == "DELETE" and request.url.path.startswith("/api/v2/tailnet/-/keys/"):
+            return httpx.Response(200)
         return httpx.Response(404, json={"message": "no such route in the fake"})
 
     def calls(self) -> list[tuple[str, str]]:
@@ -492,19 +494,78 @@ def test_two_exchanges_at_once_make_exactly_one_device(api, store) -> None:
     assert len(store.list()) == 1
 
 
-def test_too_many_failures_lock_pairing_until_the_window_passes(api, store, ticks) -> None:
-    _, code = store.add_pairing("iPhone", ttl=3600)
+def test_after_ten_failures_failed_attempts_answer_429_until_the_window_passes(api, ticks) -> None:
     for _ in range(10):
         assert api.post("/app/v1/pair", json={"code": "guess"}).status_code == 410
         ticks.now += 1
-    r = api.post("/app/v1/pair", json={"code": code})  # even the right code
+    r = api.post("/app/v1/pair", json={"code": "guess"})
     assert r.status_code == 429
     assert r.json()["error"]["code"] == "rate_limited"
     assert r.headers["retry-after"] == "590"
+    for _ in range(50):  # a flood while blocked does not extend the block
+        assert api.post("/app/v1/pair", json={"code": "guess"}).status_code == 429
     ticks.now += 589
-    assert api.post("/app/v1/pair", json={"code": code}).status_code == 429
+    r = api.post("/app/v1/pair", json={"code": "guess"})
+    assert r.status_code == 429 and r.headers["retry-after"] == "1"
     ticks.now += 1  # the first failure leaves the window
+    assert api.post("/app/v1/pair", json={"code": "guess"}).status_code == 410
+
+
+def test_a_junk_code_flood_cannot_lock_the_owner_out(api, store, ticks) -> None:
+    """The code is checked before the limiter: a valid one always works."""
+    for _ in range(30):
+        api.post("/app/v1/pair", json={"code": "guess"})
+    assert api.post("/app/v1/pair", json={"code": "guess"}).status_code == 429
+    _, code = store.add_pairing("iPhone")
+    r = api.post("/app/v1/pair", json={"code": code})
+    assert r.status_code == 201
+    # and a used code, while blocked, is just another failure
+    assert api.post("/app/v1/pair", json={"code": code}).status_code == 429
+
+
+def test_a_tailnet_ip_held_by_an_active_device_is_refused_and_the_code_kept(api, store) -> None:
+    _, first = store.add_pairing("iPhone")
+    holder = api.post("/app/v1/pair", json={"code": first, "tailnet_ip": "fd7a:115c:a1e0::7"})
+    assert holder.status_code == 201
+    _, code = store.add_pairing("iPad")
+    r = api.post(
+        "/app/v1/pair", json={"code": code, "tailnet_ip": "FD7A:115C:A1E0:0000:0000:0000:0000:0007"}
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "tailnet_ip_taken"
+    assert len(store.list()) == 1
+    assert api.app.state.pair_limiter.retry_after() is None and not api.app.state.pair_limiter._failures
+    # the code was not used up: it works once the holder is revoked
+    store.revoke(holder.json()["device"]["id"])
+    r = api.post("/app/v1/pair", json={"code": code, "tailnet_ip": "fd7a:115c:a1e0::7"})
+    assert r.status_code == 201
+
+
+def test_a_free_tailnet_ip_or_none_pairs_fine(api, store) -> None:
+    _, first = store.add_pairing("iPhone")
+    assert api.post("/app/v1/pair", json={"code": first, "tailnet_ip": "100.64.0.7"}).status_code == 201
+    _, code = store.add_pairing("iPad")
+    assert api.post("/app/v1/pair", json={"code": code, "tailnet_ip": "100.64.0.8"}).status_code == 201
+    _, code = store.add_pairing("Mac")
     assert api.post("/app/v1/pair", json={"code": code}).status_code == 201
+
+
+def test_a_wrong_code_with_a_taken_ip_is_just_a_wrong_code(api, store) -> None:
+    """Who holds an address is only told to a caller with a valid code."""
+    _, first = store.add_pairing("iPhone")
+    api.post("/app/v1/pair", json={"code": first, "tailnet_ip": "100.64.0.7"})
+    r = api.post("/app/v1/pair", json={"code": "guess", "tailnet_ip": "100.64.0.7"})
+    assert r.status_code == 410 and r.json() == INVALID
+
+
+def test_the_pair_body_is_capped_at_1_kib_without_using_the_code(api, store) -> None:
+    _, code = store.add_pairing("iPhone")
+    body = json.dumps({"code": code}).encode()
+    padded = body[:-1] + b" " * (1025 - len(body)) + b"}"
+    assert len(padded) == 1025
+    r = api.post("/app/v1/pair", content=padded)
+    assert r.status_code == 400 and "1024" in r.json()["error"]["message"]
+    fits = body[:-1] + b" " * (1024 - len(body)) + b"}"
+    assert api.post("/app/v1/pair", content=fits).status_code == 201
 
 
 @pytest.mark.parametrize(
@@ -532,7 +593,7 @@ def test_bad_bodies_are_400_and_do_not_use_the_code(api, store, body) -> None:
 def test_bodies_that_are_not_json_objects_are_400(api) -> None:
     assert api.post("/app/v1/pair", content=b"[1]").status_code == 400
     assert api.post("/app/v1/pair", content=b"nope").status_code == 400
-    assert api.post("/app/v1/pair", content=b"x" * (256 * 1024 + 1)).status_code == 400
+    assert api.post("/app/v1/pair", content=b"x" * 2000).status_code == 400
 
 
 def test_only_post_pair_skips_the_token_check(api, store) -> None:
@@ -648,3 +709,57 @@ def test_revoke_still_revokes_when_the_delete_fails(capsys, state, fake) -> None
     code, _, err = run(capsys, "--state-dir", str(state), "devices", "revoke", device.id)
     assert code == 1 and store.authenticate(token) is None
     assert "removing the node" in err and "devices:core" in err
+
+
+def test_revoke_leaves_a_node_that_another_active_device_was_paired_from(capsys, state, fake) -> None:
+    """Re-pairing a phone after a revoke gives a new device on the same
+    address; revoking the old one again must not take the new one's node."""
+    store, old, _ = paired_device(state)
+    store.revoke(old.id)
+    _, code = store.add_pairing("iPhone again")
+    new, new_token = store.redeem_pairing(code, tailnet_ip="100.64.0.7")
+    fake.devices = [node("nPHONE", "100.64.0.7", ["tag:kvali-app"])]
+    code, out, _ = run(capsys, "--state-dir", str(state), "devices", "revoke", old.id)
+    assert code == 0
+    assert "left alone" in out and new.id in out and "iPhone again" in out
+    assert fake.requests == [] and store.authenticate(new_token).id == new.id
+
+
+def test_revoke_leaves_a_node_two_active_devices_share(capsys, state, fake) -> None:
+    """Older state files may hold two active devices on one address."""
+    store, a, a_token = paired_device(state)
+    _, code = store.add_pairing("iPad")
+    b, _ = store.redeem_pairing(code)
+    conn = sqlite3.connect(state / "state.sqlite3")
+    conn.execute("UPDATE pairings SET tailnet_ip = '100.64.0.7' WHERE device_id = ?", (b.id,))
+    conn.commit()
+    conn.close()
+    fake.devices = [node("nPHONE", "100.64.0.7", ["tag:kvali-app"])]
+    code, out, _ = run(capsys, "--state-dir", str(state), "devices", "revoke", a.id)
+    assert code == 0 and store.authenticate(a_token) is None
+    assert "left alone" in out and b.id in out and fake.deleted == []
+
+
+def test_revoke_removes_the_node_when_the_other_holder_is_revoked(capsys, state, fake) -> None:
+    store, old, _ = paired_device(state)
+    store.revoke(old.id)
+    _, code = store.add_pairing("iPhone again")
+    new, _ = store.redeem_pairing(code, tailnet_ip="100.64.0.7")
+    fake.devices = [node("nPHONE", "100.64.0.7", ["tag:kvali-app"])]
+    assert run(capsys, "--state-dir", str(state), "devices", "revoke", new.id)[0] == 0
+    assert fake.deleted == ["nPHONE"]
+
+
+@pytest.mark.parametrize("delete_answer", [httpx.Response(200), httpx.Response(500)])
+def test_a_minted_key_is_deleted_when_the_pairing_cannot_be_stored(
+    capsys, state, fake, monkeypatch, delete_answer
+) -> None:
+    def broken(self, *args, **kwargs):
+        raise StateError("disk full")
+
+    monkeypatch.setattr(DeviceStore, "add_pairing", broken)
+    fake.answers[("DELETE", "/api/v2/tailnet/-/keys/kTEST1CNTRL")] = delete_answer
+    code, out, err = pair(capsys, state, "--url", URL)
+    assert code == 1 and out == "" and "disk full" in err
+    assert fake.calls()[-1] == ("DELETE", "/api/v2/tailnet/-/keys/kTEST1CNTRL")
+    assert TS_KEY not in err
