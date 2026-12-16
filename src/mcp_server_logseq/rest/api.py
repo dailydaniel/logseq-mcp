@@ -1,9 +1,10 @@
 """The App API v1 Starlette app (contract: docs/app-api-v1.md).
 
 Every request needs `Authorization: Bearer <device token>`; the only exception
-will be `POST /app/v1/pair` (it arrives with pairing). Checking the token before
-routing means an unauthenticated caller learns nothing, not even which paths
-exist. Errors are always `{"error": {"code", "message"}}` (a 409 adds `current`).
+is `POST /app/v1/pair`, which exchanges a one-time pairing code for a token.
+Checking the token before routing means an unauthenticated caller learns
+nothing else, not even which paths exist. Errors are always
+`{"error": {"code", "message"}}` (a 409 adds `current`).
 
 Writes (rest/writes.py) are validated here, strictly: unknown or missing fields
 are a 400. Each write is noted in the technical audit (device, time, call,
@@ -17,8 +18,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import zoneinfo
+from collections import deque
 from importlib import metadata
 from pathlib import Path
 from typing import Callable, Optional
@@ -34,17 +37,27 @@ from starlette.websockets import WebSocketClose
 
 from .backend import Backend, BackendError
 from .blocks import _PROP_RE, is_uuid
-from .devices import Device, DeviceStore, StateError
+from .devices import Device, DeviceStore, StateError, TailnetIpTaken, check_platform
 from ..normalize import MARKERS
 from .reads import BadRequest, NotFound, Reader, _parse_day
+from .tailscale import normalize_ip
 from .writes import Conflict, Unprocessable, Writer
 
 API_VERSION = 1
 PREFIX = "/app/v1"
-# Paths reachable without a device token. Empty until pairing lands.
-PUBLIC_PATHS: frozenset[str] = frozenset()
-# Writes: a request body, and a block's text, are capped.
+# Requests that need no device token: (method, path). Any other method on
+# these paths still needs one.
+PUBLIC: frozenset[tuple[str, str]] = frozenset({("POST", f"{PREFIX}/pair")})
+# Failed pairing attempts: after this many within the window, further failed
+# attempts answer 429 instead of 410 until the window passes. A valid code is
+# looked up first and always works, so a flood of junk codes cannot lock the
+# owner out.
+PAIR_MAX_FAILURES = 10
+PAIR_WINDOW = 600.0
+# Writes: a request body, and a block's text, are capped. A pairing body holds
+# a code, a platform and an address: far less.
 BODY_MAX = 256 * 1024
+PAIR_BODY_MAX = 1024
 CONTENT_MAX = 64 * 1024
 _TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 _ORG_ID_RE = re.compile(r"^\s*:id:\s*(\S*)\s*$", re.IGNORECASE)
@@ -84,7 +97,7 @@ class DeviceAuthMiddleware:
             # slip past the token check.
             await WebSocketClose(code=1008)(scope, receive, send)
             return
-        if scope.get("path") in PUBLIC_PATHS:
+        if (scope.get("method"), scope.get("path")) in PUBLIC:
             await self.app(scope, receive, send)
             return
         # SQLite is blocking; keep it off the event loop that /mcp shares.
@@ -190,6 +203,109 @@ async def tasks(request: Request) -> JSONResponse:
     )
 
 
+# -- pairing ------------------------------------------------------------------
+
+
+class PairLimiter:
+    """The latest failed pairing attempts, in this process's memory.
+
+    Blocked while `max_failures` of them fall within `window` seconds; failures
+    answered 429 meanwhile are not counted, so the block ends on time. It only
+    changes how failures are answered (429, not 410): the code is checked
+    first, so a valid one always works. What keeps codes safe is their 128
+    random bits. A restart forgets the count; memory stays bounded.
+    """
+
+    def __init__(
+        self,
+        max_failures: int = PAIR_MAX_FAILURES,
+        window: float = PAIR_WINDOW,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_failures = max_failures
+        self.window = window
+        self._clock = clock
+        self._failures: deque[float] = deque(maxlen=max_failures)
+        self._lock = threading.Lock()
+
+    def _prune(self, now: float) -> None:
+        while self._failures and self._failures[0] <= now - self.window:
+            self._failures.popleft()
+
+    def retry_after(self) -> Optional[int]:
+        """Seconds until an attempt is allowed again, or None if it is now."""
+        with self._lock:
+            now = self._clock()
+            self._prune(now)
+            if len(self._failures) < self.max_failures:
+                return None
+            return max(1, int(self._failures[0] + self.window - now + 0.999))
+
+    def failed(self) -> None:
+        with self._lock:
+            now = self._clock()
+            self._prune(now)
+            self._failures.append(now)
+
+
+async def pair(request: Request) -> JSONResponse:
+    """Exchange a one-time pairing code (from `kvali pair`) for a device token."""
+    data = await _body(request, PAIR_BODY_MAX)
+    _fields(data, ("code",), ("platform", "tailnet_ip"))
+    code = data["code"]
+    if not isinstance(code, str):
+        raise BadRequest("code must be a string")
+    platform = data.get("platform")
+    if platform is not None:
+        if not isinstance(platform, str):
+            raise BadRequest("platform must be a string")
+        try:
+            platform = check_platform(platform)
+        except StateError as exc:
+            raise BadRequest(str(exc)) from None
+    tailnet_ip = data.get("tailnet_ip")
+    if tailnet_ip is not None:
+        ip = normalize_ip(tailnet_ip) if isinstance(tailnet_ip, str) else None
+        if ip is None:
+            raise BadRequest("tailnet_ip must be an IPv4 or IPv6 address")
+        tailnet_ip = ip
+
+    try:
+        paired = await run_in_threadpool(
+            request.app.state.store.redeem_pairing, code.strip(), platform, tailnet_ip
+        )
+    except TailnetIpTaken:
+        return error(
+            400, "tailnet_ip_taken",
+            "an active device was paired from this tailnet address; revoke it first",
+        )
+    if paired is None:
+        limiter: PairLimiter = request.app.state.pair_limiter
+        wait = limiter.retry_after()
+        if wait is not None:  # not counted: the window ends on time
+            return error(
+                429, "rate_limited", "too many failed pairing attempts; try again later",
+                headers={"Retry-After": str(wait)},
+            )
+        limiter.failed()
+        log.warning("App API: a pairing code was refused (unknown, expired or used)")
+        return error(410, "pair_code_invalid", "pairing code is invalid, expired or already used")
+    device, token = paired
+    log.info("App API: paired device %s %r", device.id, device.name)
+    return JSONResponse(
+        {
+            "token": token,
+            "device": {
+                "id": device.id,
+                "name": device.name,
+                "role": device.role,
+                "platform": device.platform,
+            },
+        },
+        status_code=201,
+    )
+
+
 # -- writes -------------------------------------------------------------------
 
 
@@ -199,18 +315,18 @@ def _default_writer() -> Writer:
     return Writer(Backend(server.get_client()), server._cfg())
 
 
-async def _body(request: Request) -> dict:
+async def _body(request: Request, limit: int = BODY_MAX) -> dict:
     try:
         declared = int(request.headers.get("content-length") or 0)
     except ValueError:
         raise BadRequest("bad Content-Length") from None
-    if declared > BODY_MAX:
-        raise BadRequest(f"body is larger than {BODY_MAX} bytes")
+    if declared > limit:
+        raise BadRequest(f"body is larger than {limit} bytes")
     raw = bytearray()
     async for chunk in request.stream():
         raw += chunk
-        if len(raw) > BODY_MAX:
-            raise BadRequest(f"body is larger than {BODY_MAX} bytes")
+        if len(raw) > limit:
+            raise BadRequest(f"body is larger than {limit} bytes")
     try:
         data = json.loads(raw or b"null")
     except ValueError:
@@ -429,10 +545,12 @@ def build_app(
     store: DeviceStore,
     reader_factory: Optional[Callable[[], Reader]] = None,
     writer_factory: Optional[Callable[[], Writer]] = None,
+    pair_limiter: Optional[PairLimiter] = None,
 ) -> Starlette:
     app = Starlette(
         routes=[
             Route(f"{PREFIX}/meta", meta, methods=["GET"]),
+            Route(f"{PREFIX}/pair", pair, methods=["POST"]),
             Route(f"{PREFIX}/today", today, methods=["GET"]),
             Route(f"{PREFIX}/pages/{{name:path}}", page, methods=["GET"]),
             Route(f"{PREFIX}/blocks/{{uuid}}", block, methods=["GET"]),
@@ -456,5 +574,6 @@ def build_app(
     app.state.reader_factory = reader_factory or _default_reader
     app.state.writer_factory = writer_factory or _default_writer
     app.state.store = store
+    app.state.pair_limiter = pair_limiter or PairLimiter()
     app.add_middleware(DeviceAuthMiddleware, store=store)
     return app

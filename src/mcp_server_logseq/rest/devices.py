@@ -1,9 +1,10 @@
-"""Device tokens and roles for the App API, and the technical audit of its
-writes, kept in a SQLite state file.
+"""Device tokens and roles for the App API, pairing codes, and the technical
+audit of its writes, kept in a SQLite state file.
 
 One token per device. The file stores only the token's SHA-256, never the token
 itself, plus id, name, platform, role, created, last seen and revoked. A token
-is shown once, when the device is added, and cannot be recovered afterwards.
+is shown once, when the device is added (or paired), and cannot be recovered
+afterwards. Pairing codes are stored the same way: only their SHA-256.
 
 The state file lives in its own writable directory (`LOGSEQ_MCP_STATE_DIR`),
 apart from the read-only config: the server and the `kvali` CLI both open it.
@@ -74,6 +75,24 @@ _ADDITIVE: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS writes_at ON writes (at)",
+    # One-time pairing codes (`kvali pair`): the code's hash, the device it is
+    # for, its expiry, and once used, the device it made and the phone's
+    # tailnet address (so revoke can remove that node). Never the code itself.
+    """
+    CREATE TABLE IF NOT EXISTS pairings (
+        id         TEXT PRIMARY KEY,
+        code_hash  TEXT NOT NULL UNIQUE,
+        name       TEXT NOT NULL,
+        platform   TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at    TEXT,
+        device_id  TEXT,
+        ts_key_id  TEXT,
+        tailnet_ip TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS pairings_device ON pairings (device_id)",
 )
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -85,6 +104,29 @@ class WriteRecord:
     endpoint: str
     block_uuid: Optional[str]
     status: int
+
+
+@dataclass(frozen=True)
+class Pairing:
+    id: str
+    name: str
+    platform: str
+    created_at: str
+    expires_at: str
+    used_at: Optional[str]
+    device_id: Optional[str]
+    ts_key_id: Optional[str]
+    tailnet_ip: Optional[str]
+
+
+_PAIRING_COLUMNS = (
+    "id, name, platform, created_at, expires_at, used_at, device_id, ts_key_id, tailnet_ip"
+)
+# A pairing code is valid for this long at most (and at least this short).
+PAIR_TTL_MIN = 60
+PAIR_TTL_MAX = 3600
+# Longer codes are rejected before hashing.
+_CODE_MAX = 128
 
 
 class StateError(Exception):
@@ -144,6 +186,35 @@ _COLUMNS = "id, name, platform, role, created_at, last_seen_at, revoked_at"
 
 def _device(row: tuple) -> Device:
     return Device(*row)
+
+
+def check_platform(platform: str) -> str:
+    """A platform as stored (lower case); StateError if it is not allowed."""
+    platform = platform.strip().lower()
+    if not platform or len(platform) > PLATFORM_MAX:
+        raise StateError(f"platform must be 1–{PLATFORM_MAX} characters")
+    return platform
+
+
+def check_device(name: str, platform: str, role: str = "owner") -> tuple[str, str]:
+    """A device's name and platform as stored (spaces folded, platform lower
+    case); StateError if either, or the role, is not allowed."""
+    name = " ".join(name.split())
+    if not name or len(name) > NAME_MAX:
+        raise StateError(f"device name must be 1–{NAME_MAX} characters")
+    platform = check_platform(platform)
+    if role not in ROLES:
+        raise StateError(f"unknown role {role!r}; roles: {', '.join(ROLES)}")
+    return name, platform
+
+
+class _Lost(Exception):
+    """Another exchange used the pairing code first."""
+
+
+class TailnetIpTaken(Exception):
+    """A valid pairing code came with a tailnet address that an active device
+    already holds. Nothing was written; the code is still unused."""
 
 
 _T = TypeVar("_T")
@@ -251,26 +322,26 @@ class DeviceStore:
     def add(self, name: str, platform: str = "ios", role: str = "owner") -> tuple[Device, str]:
         """Add a device; return it and its token. The token is not stored and is
         never shown again."""
-        name = " ".join(name.split())
-        platform = platform.strip().lower()
-        if not name or len(name) > NAME_MAX:
-            raise StateError(f"device name must be 1–{NAME_MAX} characters")
-        if not platform or len(platform) > PLATFORM_MAX:
-            raise StateError(f"platform must be 1–{PLATFORM_MAX} characters")
-        if role not in ROLES:
-            raise StateError(f"unknown role {role!r}; roles: {', '.join(ROLES)}")
+        name, platform = check_device(name, platform, role)
+        with self._write() as conn:
+            return self._insert_device(conn, name, platform, role)
 
+    def _insert_device(
+        self, conn: sqlite3.Connection, name: str, platform: str, role: str
+    ) -> tuple[Device, str]:
+        """Insert a checked device inside the caller's transaction."""
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)  # 256 random bits
         created = _stamp(self._clock())
         for _ in range(5):
             device_id = secrets.token_hex(4)
             try:
-                with self._write() as conn:
-                    conn.execute(
-                        "INSERT INTO devices (id, name, platform, role, token_sha256, created_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?)",
-                        (device_id, name, platform, role, hash_token(token), created),
-                    )
+                # A constraint failure undoes this statement only, not the
+                # transaction around it.
+                conn.execute(
+                    "INSERT INTO devices (id, name, platform, role, token_sha256, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (device_id, name, platform, role, hash_token(token), created),
+                )
             except sqlite3.IntegrityError:
                 continue  # an id collision; try another
             return Device(device_id, name, platform, role, created, None, None), token
@@ -329,6 +400,102 @@ class DeviceStore:
                 (_stamp(self._clock()), device_id),
             )
         return self.get(device_id)
+
+    # -- pairing ------------------------------------------------------------
+
+    @_state_errors
+    def add_pairing(
+        self, name: str, platform: str = "ios", ttl: int = 600, ts_key_id: Optional[str] = None
+    ) -> tuple[Pairing, str]:
+        """Create a one-time pairing code for a device to be named `name`;
+        return the pairing and the code. Only the code's hash is stored."""
+        name, platform = check_device(name, platform)
+        if not PAIR_TTL_MIN <= ttl <= PAIR_TTL_MAX:
+            raise StateError(f"ttl must be {PAIR_TTL_MIN}–{PAIR_TTL_MAX} seconds")
+        code = secrets.token_urlsafe(16)  # 128 random bits
+        now = self._clock()
+        created, expires = _stamp(now), _stamp(now + datetime.timedelta(seconds=ttl))
+        pairing_id = secrets.token_hex(8)
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO pairings"
+                " (id, code_hash, name, platform, created_at, expires_at, ts_key_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (pairing_id, hash_token(code), name, platform, created, expires, ts_key_id),
+            )
+        pairing = Pairing(
+            pairing_id, name, platform, created, expires, None, None, ts_key_id, None
+        )
+        return pairing, code
+
+    @_state_errors
+    def redeem_pairing(
+        self, code: str, platform: Optional[str] = None, tailnet_ip: Optional[str] = None
+    ) -> Optional[tuple[Device, str]]:
+        """Exchange a pairing code for a new owner device and its token, in one
+        transaction. None if the code is unknown, expired or already used (the
+        caller cannot tell which). `platform` overrides the pairing's.
+
+        `tailnet_ip` (canonical form) is refused with TailnetIpTaken, the code
+        left unused, if an active device was paired from that address: revoke
+        would otherwise take one node for two devices."""
+        if not code or len(code) > _CODE_MAX:
+            return None
+        if platform is not None:
+            platform = check_platform(platform)
+        now = _stamp(self._clock())
+        try:
+            with self._write() as conn:
+                row = conn.execute(
+                    "SELECT id, name, platform FROM pairings"
+                    " WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?",
+                    (hash_token(code), now),
+                ).fetchone()
+                if row is None:
+                    return None
+                pairing_id, name, paired_platform = row
+                if tailnet_ip and self._ip_holders(conn, tailnet_ip):
+                    raise TailnetIpTaken(tailnet_ip)
+                device, token = self._insert_device(
+                    conn, name, platform or paired_platform, "owner"
+                )
+                used = conn.execute(
+                    "UPDATE pairings SET used_at = ?, device_id = ?, tailnet_ip = ?"
+                    " WHERE id = ? AND used_at IS NULL",
+                    (now, device.id, tailnet_ip, pairing_id),
+                )
+                if used.rowcount != 1:
+                    raise _Lost  # rolls the new device back too
+        except _Lost:
+            return None
+        return device, token
+
+    @staticmethod
+    def _ip_holders(conn: sqlite3.Connection, tailnet_ip: str) -> list[Device]:
+        rows = conn.execute(
+            "SELECT DISTINCT d.id, d.name, d.platform, d.role, d.created_at, d.last_seen_at,"
+            " d.revoked_at FROM devices d JOIN pairings p ON p.device_id = d.id"
+            " WHERE p.tailnet_ip = ? AND d.revoked_at IS NULL ORDER BY d.created_at, d.id",
+            (tailnet_ip,),
+        ).fetchall()
+        return [_device(r) for r in rows]
+
+    @_state_errors
+    def active_devices_with_ip(self, tailnet_ip: str) -> list[Device]:
+        """Active (not revoked) devices paired from this tailnet address."""
+        with self._connect() as conn:
+            return self._ip_holders(conn, tailnet_ip)
+
+    @_state_errors
+    def pairing_for_device(self, device_id: str) -> Optional[Pairing]:
+        """The pairing that created this device, if it was paired."""
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT {_PAIRING_COLUMNS} FROM pairings WHERE device_id = ?"
+                " ORDER BY used_at DESC LIMIT 1",
+                (device_id,),
+            ).fetchone()
+        return Pairing(*row) if row else None
 
     # -- write audit --------------------------------------------------------
 
