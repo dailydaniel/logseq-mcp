@@ -184,11 +184,13 @@ on `/mcp`). Contract and roadmap: [`docs/app-api-v1.md`](docs/app-api-v1.md).
 So far: the listener, device tokens, pairing (`kvali pair`, `POST /app/v1/pair`),
 `GET /app/v1/meta`, the read endpoints
 (`today`, `pages/{name}`, `blocks/{uuid}`, `search`, `tasks`) and the owner's
-writes (`POST journal`, `POST blocks`, `PATCH blocks/{uuid}`, `PATCH tasks/{uuid}`),
-behind the same blacklist as the MCP tools. Writes from the app and from MCP
-tools share one lock (within this server process: agents on their own stdio
-process are outside it), are read back before the answer, and are safe to
-retry; they add no journal lines (`kvali audit` lists them, without content).
+writes (`POST journal`, `POST blocks`, `PATCH blocks/{uuid}`, `PATCH tasks/{uuid}`)
+and flashcards (`cards/decks`, `cards/due`, `POST cards/{uuid}/review`, scheduled
+with Logseq's own SM-5), behind the same blacklist as the MCP tools. Writes from
+the app and from MCP tools share one lock (within this server process: agents on
+their own stdio process are outside it), are read back before the answer, and
+are safe to retry; they add no journal lines (`kvali audit` lists them, without
+content).
 
 ```bash
 mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001

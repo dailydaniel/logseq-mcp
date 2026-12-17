@@ -6,9 +6,9 @@ Checking the token before routing means an unauthenticated caller learns
 nothing else, not even which paths exist. Errors are always
 `{"error": {"code", "message"}}` (a 409 adds `current`).
 
-Writes (rest/writes.py) are validated here, strictly: unknown or missing fields
-are a 400. Each write is noted in the technical audit (device, time, call,
-block uuid, status — never content).
+Writes (rest/writes.py; card reviews, rest/cards.py) are validated here,
+strictly: unknown or missing fields are a 400. Each write is noted in the
+technical audit (device, time, call, block uuid, status — never content).
 """
 
 from __future__ import annotations
@@ -35,8 +35,10 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
+from . import srs
 from .backend import Backend, BackendError
 from .blocks import _PROP_RE, is_uuid
+from .cards import Cards
 from .devices import Device, DeviceStore, StateError, TailnetIpTaken, check_platform
 from ..normalize import MARKERS
 from .reads import BadRequest, NotFound, Reader, _parse_day
@@ -505,6 +507,62 @@ async def patch_task(request: Request) -> JSONResponse:
     return await _audited(request, "PATCH /tasks", lambda: path_uuid, run)
 
 
+# -- cards --------------------------------------------------------------------
+
+
+def _default_cards() -> Cards:
+    from .. import server
+
+    return Cards(Backend(server.get_client()), server._cfg())
+
+
+def _cards(request: Request) -> Cards:
+    return request.app.state.cards_factory()
+
+
+async def card_decks(request: Request) -> JSONResponse:
+    return JSONResponse(await _cards(request).decks())
+
+
+async def cards_due(request: Request) -> JSONResponse:
+    p = request.query_params
+    return JSONResponse(await _cards(request).due(p.get("deck"), p.get("limit")))
+
+
+def _instant(value, field: str) -> datetime.datetime:
+    """An ISO-8601 time with an offset (`Z` or `+09:00`)."""
+    if not isinstance(value, str) or len(value) > 64:
+        raise BadRequest(f"{field} must be an ISO-8601 time with an offset")
+    try:
+        t = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise BadRequest(f"{field} must be an ISO-8601 time with an offset") from None
+    if t.tzinfo is None:
+        raise BadRequest(f"{field} needs an offset (Z or +HH:MM)")
+    return t
+
+
+async def review_card(request: Request) -> JSONResponse:
+    path_uuid = request.path_params["uuid"]
+
+    async def run():
+        uuid = _uuid(path_uuid, "the card uuid")
+        data = await _body(request)
+        _fields(data, ("score", "reviewed_at", "seen_last_reviewed"))
+        score = data["score"]
+        if isinstance(score, bool) or not isinstance(score, int) or score not in srs.GRADES:
+            raise BadRequest("score must be 1, 3 or 5")
+        reviewed_at = _instant(data["reviewed_at"], "reviewed_at")
+        seen = data["seen_last_reviewed"]
+        if seen is not None:
+            seen = srs.parse_time(seen) if isinstance(seen, str) and len(seen) <= 64 else None
+            if seen is None:
+                raise BadRequest("seen_last_reviewed must be the card's last_reviewed or null")
+        return await _cards(request).review(uuid, score, reviewed_at, seen)
+
+    return await _audited(request, "POST /cards/review", lambda: path_uuid, run)
+
+
 async def _conflict(request: Request, exc: Conflict) -> JSONResponse:
     return JSONResponse(
         {"error": {"code": "conflict", "message": exc.message, "current": exc.current}},
@@ -546,6 +604,7 @@ def build_app(
     reader_factory: Optional[Callable[[], Reader]] = None,
     writer_factory: Optional[Callable[[], Writer]] = None,
     pair_limiter: Optional[PairLimiter] = None,
+    cards_factory: Optional[Callable[[], Cards]] = None,
 ) -> Starlette:
     app = Starlette(
         routes=[
@@ -560,6 +619,9 @@ def build_app(
             Route(f"{PREFIX}/search", search, methods=["GET"]),
             Route(f"{PREFIX}/tasks", tasks, methods=["GET"]),
             Route(f"{PREFIX}/tasks/{{uuid}}", patch_task, methods=["PATCH"]),
+            Route(f"{PREFIX}/cards/decks", card_decks, methods=["GET"]),
+            Route(f"{PREFIX}/cards/due", cards_due, methods=["GET"]),
+            Route(f"{PREFIX}/cards/{{uuid}}/review", review_card, methods=["POST"]),
         ],
         exception_handlers={
             HTTPException: _http_error,
@@ -573,6 +635,7 @@ def build_app(
     )
     app.state.reader_factory = reader_factory or _default_reader
     app.state.writer_factory = writer_factory or _default_writer
+    app.state.cards_factory = cards_factory or _default_cards
     app.state.store = store
     app.state.pair_limiter = pair_limiter or PairLimiter()
     app.add_middleware(DeviceAuthMiddleware, store=store)

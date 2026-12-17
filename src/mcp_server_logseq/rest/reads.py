@@ -22,6 +22,7 @@ from ..config import AppConfig, WorklogCfg, _edn_dumps
 from ..journal import ISO_DATE_RE, journal_page
 from ..normalize import MARKERS, normalize_block
 from .. import queries as q
+from . import srs
 from .backend import Backend, BackendError
 from .blocks import (
     block_ref_uuids,
@@ -45,6 +46,7 @@ _PAGE = "{:block/page [:block/name :block/journal-day :block/original-name]}"
 # Only what the App API reads: a `*` pull would ship every attribute of every hit.
 _PULL = f"[:block/uuid :block/content {_PAGE}]"
 _TASK_PULL = f"[:block/uuid :block/content {_PAGE} {{:block/path-refs [:block/name]}}]"
+CARDS_QUERY = f'[:find (pull ?b {_PULL}) :where [?p :block/name "card"] [?b :block/refs ?p]]'
 
 
 class NotFound(Exception):
@@ -488,38 +490,21 @@ class Reader:
         raws = q.flatten_pull_rows(rows if isinstance(rows, list) else [])
         return [self._as_task(norm) for _, norm in await self._visible(raws) if norm.get("status")]
 
+    async def visible_cards(self) -> list[dict]:
+        """Every `#card` block the app may see, normalized, with `page` and
+        `journal_day_iso` set. A card is a block that references the `card`
+        page (`#card`, `[[card]]`, `tags:: card`), as Logseq's own query has it."""
+        raws = q.flatten_pull_rows(_rows(await self.backend.call("logseq.DB.datascriptQuery", [CARDS_QUERY])))
+        return [norm for _, norm in await self._visible(raws)]
+
     async def cards_due(self) -> int:
         """`#card` blocks due now, by Logseq's own rule (srs.cljs `query-scheduled`):
         never reviewed, unparseable schedule, or next schedule already past."""
-        dq = (
-            f"[:find (pull ?b {_PULL}) :where [?p :block/name \"card\"] "
-            "[?b :block/refs ?p]]"
-        )
-        raws = q.flatten_pull_rows(_rows(await self.backend.call("logseq.DB.datascriptQuery", [dq])))
         now = self._now()
-        due = 0
-        for _, norm in await self._visible(raws):
-            props = parse_properties(norm["raw_content"])
-            if _card_due(props, now):
-                due += 1
-        return due
-
-
-def _card_due(props: dict[str, str], now: datetime.datetime) -> bool:
-    try:
-        repeats = int(float(props.get("card-repeats", "")))
-    except ValueError:
-        return True
-    if repeats < 1:
-        return True
-    raw = props.get("card-next-schedule", "")
-    try:
-        nxt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return True
-    if nxt.tzinfo is None:
-        nxt = nxt.replace(tzinfo=datetime.timezone.utc)
-    return nxt < now
+        return sum(
+            1 for norm in await self.visible_cards()
+            if srs.is_due(parse_properties(norm["raw_content"]), now)
+        )
 
 
 __all__ = ["BadRequest", "NotFound", "Reader"]
