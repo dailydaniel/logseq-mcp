@@ -66,6 +66,7 @@ class FakeLogseq:
         self.null_on: Optional[str] = None  # method name → answer null
         self.drop_writes = False  # writes answer as usual but change nothing
         self.writes: list[tuple[str, list]] = []  # every write call, with its args
+        self.files: dict[str, str] = {}  # graph files with `:file/content` (path → text)
 
     # -- building -----------------------------------------------------------
 
@@ -273,6 +274,13 @@ class FakeLogseq:
                     if n.startswith(prefix):
                         rows.append([n, b.uuid, b.content])
             return rows
+        m = re.search(r'\[\(= \?s "([^"]+)"\)\]', dq)
+        if m and ':block/name "card"' in dq:  # is this block a card?
+            b = self._by_uuid(m.group(1))
+            return [[b.id]] if b and "card" in self._refs(b) else []
+        if ":file/path" in dq:  # files by path, with their content
+            wanted = set(re.findall(r'"([^"]+)"', dq.split("contains?", 1)[1].split("?p", 1)[0]))
+            return [[path, text] for path, text in self.files.items() if path in wanted]
         if ':block/name "card"' in dq:
             return [[self._pulled(b)] for b in self.blocks.values() if "card" in self._refs(b)]
         m = re.search(r"\(contains\? #\{([^}]*)\} \?m\)", dq)

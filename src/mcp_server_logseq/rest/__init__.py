@@ -9,6 +9,8 @@ device token is not valid on `/mcp`.
 - `api.py`     — the Starlette app: token check, JSON errors, routes, write validation.
 - `reads.py`   — the read endpoints, behind the blacklist.
 - `writes.py`  — the write endpoints: lock, blacklist, idempotency, read-back.
+- `cards.py`   — flashcards: decks, due cards, reviews (a review is a block write).
+- `srs.py`     — Logseq's SM-5 card scheduling and the card-* properties (pure).
 - `edits.py`   — text rules for writes: comparing, task rewrites (pure).
 - `blocks.py`  — the contract's Block/Page/Task shapes (pure).
 - `backend.py` — Logseq calls with every answer checked.

@@ -1,12 +1,12 @@
 # App API v1 (REST for the Kvali iOS app)
 
-**Status: design contract, partly implemented** (steps 2–4 of §7 and
-pairing from step 5: the listener, device tokens, `kvali devices`, `kvali pair`,
-`POST /pair`, `GET /meta`, the read endpoints and the owner's writes; server
-0.16.0). It describes the REST layer
-next to the MCP endpoint so a native phone app (Kvali) can read and edit the
-graph. Implementation lands in small steps, each in its own PR; this file
-changes with them.
+**Status: design contract, partly implemented** (steps 2–4 of §7, pairing
+and cards from step 5: the listener, device tokens, `kvali devices`,
+`kvali pair`, `POST /pair`, `GET /meta`, the read endpoints, the owner's writes
+and flashcards; server 0.17.0; the agents overview is not built yet). It
+describes the REST layer next to the MCP endpoint so a native phone app
+(Kvali) can read and edit the graph. Implementation lands in small steps, each
+in its own PR; this file changes with them.
 
 Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
 
@@ -174,12 +174,12 @@ setups. It prints the token once, alone on stdout.
 | 400 | `bad_request` | invalid fields |
 | 400 | `tailnet_ip_taken` | pairing: an active device was paired from that tailnet address (§2) |
 | 401 | `unauthorized` | missing, unknown or revoked token |
-| 404 | `not_found` | no such page/block, or hidden by the blacklist |
+| 404 | `not_found` | no such page/block, or hidden by the blacklist; a review of a block that is not a card |
 | 409 | `conflict` | `base` or expected marker differs (`current` = the block now); card reviewed elsewhere meanwhile (`current` = the card now) |
 | 405 | `method_not_allowed` | known path, wrong method |
 | 410 | `pair_code_invalid` | pairing code unknown, expired or used (one answer for all three) |
 | 422 | `client_id_reused` | same `client_id`, different content |
-| 422 | `unsupported` | e.g. moving the date of a repeating task (`.+1w`) — not in v1 |
+| 422 | `unsupported` | e.g. moving the date of a repeating task (`.+1w`), or a first review of a card whose first line is not text — not in v1 |
 | 429 | `rate_limited` | too many failed pairing attempts (§2) |
 | 500 | `internal_error` | a server bug; details only in the server log |
 | 502 | `backend_error` | Logseq returned an error |
@@ -221,11 +221,15 @@ Page {
 Task = Block + { page: string, journal_day: "YYYY-MM-DD" | null }   // no children
 
 Card {
-  block:   Block                // question = text, answer = children
-  page:    string               // the card's page; its namespace is the deck
-  state:   { interval: number|null, repeats: int, ease: number,
-             next: string|null, last_reviewed: string|null, last_score: int|null }   // the card-* properties
-  is_new:  bool                 // never reviewed
+  block:   Block                // question = text (the #card tag stays in it), answer = children
+  page:    string               // the card's page = its deck
+  state:   { interval: number|null,      // card-last-interval in days (-1 after "forgotten")
+             repeats: int,               // card-repeats, 0 if none
+             ease: number,               // card-ease-factor, 2.5 if none
+             next: string|null,          // card-next-schedule as written (UTC ISO-8601), null if none or unreadable
+             last_reviewed: string|null, // card-last-reviewed as written; send it back as seen_last_reviewed
+             last_score: int|null }      // card-last-score: 1, 3 or 5
+  is_new:  bool                 // never reviewed (repeats < 1)
 }
 ```
 
@@ -317,10 +321,14 @@ No deletes in v1.
 
 ### Cards
 
-Cards are blocks tagged `#card` anywhere in the graph. Question = block text,
-answer = its children. A deck is a page; `deck=` takes a page name and also
-matches its namespace children (`deck=cards/lang` covers `cards/lang/words`).
-Cloze (`{{cloze …}}`) is not supported in v1.
+Cards are blocks tagged `#card` anywhere in the graph — every block that
+references the `card` page (`#card`, `[[card]]`, `tags:: card`), as Logseq's
+own query has it. Question = block text, answer = its children. A card's deck
+is its page; namespace pages are separate decks (`cards/lang` and
+`cards/lang/words`), the app groups them by prefix. Cloze (`{{cloze …}}`) is
+not supported in v1. Hidden cards (blacklisted page, tainted block) are left
+out of every list and count, and answer 404 to a review; hidden children of a
+card are placeholders, as in a page.
 
 **A card's state lives only in Logseq**, in the six block properties Logseq's
 own review writes: `card-last-interval`, `card-repeats`, `card-ease-factor`,
@@ -330,29 +338,34 @@ like a review in Logseq, and the other way round.
 
 **The server computes the schedule with Logseq's own formula.** Logseq's API
 has no call to review a card, so the server ports `next-interval` (SM-5) from
-Logseq's `src/main/frontend/extensions/srs.cljs` one to one:
+Logseq's `src/main/frontend/extensions/srs.cljs` (0.10.x) one to one
+(`rest/srs.py`):
 - the same ease factor update and the same optimal-factor matrix — Logseq
   keeps it per graph in `logseq/srs-of-matrix.edn`; the server reads it through
-  the Logseq API (`:file/content`);
-- the same `:srs/learning-fraction` and `:srs/initial-interval` settings from
-  `config.edn`;
+  the Logseq API (`:file/content`) on every review, never writes it, and starts
+  from an empty matrix (Logseq's start) if the file is absent;
+- the same `:srs/learning-fraction` (0.5) and `:srs/initial-interval` (4)
+  settings from `config.edn` (commented-out lines ignored; defaults when
+  missing or out of range);
 - the same output: interval in days with two decimals, times as UTC ISO-8601
-  with milliseconds, next schedule = review time + interval × 24 h.
+  with milliseconds.
 
-Porting traps, each pinned by a test against values Logseq itself wrote
-(same inputs → the same six properties):
+Porting traps, each pinned by a test (`tests/test_rest_cards.py`); the rules
+were checked against what Logseq wrote in a real graph:
 - the interval is computed from the matrix **after** this review's update; the
   server applies the update in memory even though it never writes the file;
 - plain doubles in the same order of operations as the JS; rounding is
   `Math.round` (half up), not Python's `round`;
-- **matrix lookup.** The code looks the matrix up with the unrounded ease
-  factor (e.g. 2.22 + 0.1 = 2.3200000000000003) while the stored keys are
-  rounded, which by the code should miss and fall back. Intervals written by
-  Logseq in a real graph, however, match a *hit* (an interval equal to
-  `M[2][2.32] × M[1][2.32]`, not the fallback `2.32 × 4`). Unexplained so far
-  (a different Logseq build or client is possible). The golden tests and one
-  controlled review with a recorded before-state decide: the server reproduces
-  what Logseq actually writes;
+- **matrix lookup** with the ease factor rounded to two decimals, like the
+  stored keys. In the JS the key is the unrounded float (2.22 + 0.1 =
+  2.3200000000000003), which by the code should miss and fall back, yet the
+  intervals Logseq wrote in a real graph match the *hit*
+  (`M[2][2.32] × M[1][2.32]`, not `2.32 × 4`); the server reproduces what
+  Logseq actually writes;
+- **next schedule = review time + ⌊24 × interval⌋ hours.** cljs-time adds the
+  hours with `setUTCHours`, which drops the fraction: an interval of 4.2 days
+  is 100 hours, not 100.8. Logseq's own schedules in a real graph show exactly
+  this;
 - numbers are written the JS way: `4`, not `4.0`; `-1` on forgotten; the ease
   factor is unchanged when the score is below 3;
 - the string `"nil"` (written by Logseq's card reset) reads as empty;
@@ -361,37 +374,78 @@ Porting traps, each pinned by a test against values Logseq itself wrote
 
 | Call | Does |
 | --- | --- |
-| `GET /app/v1/cards/decks` | `{decks: [{name, total, due, new}]}` — one entry per page that has cards; the app groups namespaces |
-| `GET /app/v1/cards/due?deck=&limit=` | `{cards: [Card]}` — due as in Logseq: new cards and cards whose `card-next-schedule` has passed, sorted by `card-next-schedule` with new cards (no schedule) first, as Logseq's code sorts |
-| `POST /app/v1/cards/{uuid}/review` | `{score: 1\|3\|5, reviewed_at, seen_last_reviewed}` → `{card}` |
+| `GET /app/v1/cards/decks` | `{decks: [{name, total, due, new}]}` — one entry per page that has visible cards, sorted by name (case-insensitive). `due` = due now, new cards included; `new` = never reviewed |
+| `GET /app/v1/cards/due?deck=&limit=` | `{cards: [Card], resolved}` — the cards to study now. `deck` (optional) is a page name and also matches its namespace children (`deck=cards/lang` covers `cards/lang/words`, not `cards/language`; case and a trailing `/` do not matter). `limit` 1–100, default 20 |
+| `POST /app/v1/cards/{uuid}/review` | `{score: 1\|3\|5, reviewed_at, seen_last_reviewed}` → 200 `{card, resolved}`; 400, 404, 409, 422, 502 |
 
+**Due** is Logseq's rule (`query-scheduled`): never reviewed (`card-repeats`
+missing or below 1), no readable `card-next-schedule`, or that schedule already
+past. **The order is the owner's study order**, as the Cards workflow has run
+it so far — not Logseq's (which sorts by schedule with new cards first):
+1. forgotten cards (`card-last-score` 1), by schedule;
+2. reviews, by schedule (earliest first);
+3. new cards, by page name and then in outline order (new words come in the
+   order they were written).
+
+The server does not shuffle: the order is deterministic, `limit` takes the
+first ones, and the app shuffles what it got for the session.
+
+**Review.** Body checked strictly like every write (unknown or missing field,
+wrong type → 400): `score` is the JSON integer 1, 3 or 5; `reviewed_at` is an
+ISO-8601 time **with an offset** (`2026-01-02T20:59:00+09:00` or `…Z`);
+`seen_last_reviewed` is `null` or a time.
 - **Three grades, as in Logseq:** 1 = forgotten, 3 = hard, 5 = remembered.
 - `reviewed_at` is when the button was pressed, sent by the app. The server
   computes from it, not from arrival time, so reviews work offline: the app
   prefetches due cards, queues the grades and sends them later with the same
-  result. A `reviewed_at` more than 5 minutes in the future → 400.
-- `seen_last_reviewed` is the card's `card-last-reviewed` as the app saw it
+  result. A `reviewed_at` more than 5 minutes in the future, or before 2000,
+  → 400.
+- `seen_last_reviewed` is the card's `state.last_reviewed` as the app saw it
   (`null` for a new card). A mismatch means the card was reviewed elsewhere
-  meanwhile (e.g. in Logseq while the phone was offline) → 409 with the
-  current card, and the queued review is dropped. Without this check the card
-  would be scored twice.
+  meanwhile (e.g. in Logseq while the phone was offline) → 409 with
+  `current` = the card now, and the queued review is dropped. Without this
+  check the card would be scored twice.
 - The queue is sent one write at a time, in `reviewed_at` order. The app does
   not show a card again while a review of it is still queued: it cannot know
   the next schedule, the server computes it.
-- Retries: if `card-last-reviewed` already equals `reviewed_at` → 200, no
-  write. **This check runs before the `seen_last_reviewed` check**, or every
-  retry of an applied review would get 409. Times are compared as instants,
-  not strings (Swift's default ISO-8601 has no milliseconds); the server
-  canonicalises to Logseq's `2026-01-02T03:04:05.678Z` form before writing.
-- One block write, under the global write lock, with read-back: the server
-  changes only the `card-*` lines and keeps the rest (as Logseq does). A card
-  that was never reviewed has no such lines yet; the server inserts them where
-  Logseq's `insert-properties` would — tested on multi-line blocks.
+- Retries: if `card-last-reviewed` already equals `reviewed_at` → 200 with the
+  card, no write. **This check runs before the `seen_last_reviewed` check**,
+  or every retry of an applied review would get 409. Times are compared as
+  instants to the millisecond, not as strings (Swift's default ISO-8601 has no
+  milliseconds); the server canonicalises to Logseq's
+  `2026-01-02T03:04:05.678Z` form before writing.
+- One block write, under the global write lock, with read-back (a write that
+  did not land → 502, safe to retry): the server rewrites only the six
+  `card-*` lines and keeps every other line byte for byte — the text, other
+  properties, `id::`, the LOGBOOK; children are not touched. An existing
+  `card-*` line is rewritten where it stands. A card that was never reviewed
+  has no such lines yet; they go where Logseq's `insert-property` puts them:
+  after the property lines under the block's first line, or right under that
+  line — also in a block of several lines. A card whose first line is code, a
+  drawer or a date and that has no `card-*` lines yet → 422 `unsupported`.
+- Blacklist and existence: a hidden card, a missing block, or a block that is
+  not a card → 404, nothing written.
 - **Forgotten (1):** after scoring, Logseq's button also sets the next schedule
   to tomorrow 00:00 local time. The server uses 00:00 of the day after
-  `reviewed_at`, in the server's time zone — not "tomorrow" from arrival time,
-  or a late replay would differ. A forgotten card is not repeated within the
-  current session.
+  `reviewed_at`, in the server's time zone (`TZ`, as `GET /meta` reports it) —
+  not "tomorrow" from arrival time, or a late replay would differ. A forgotten
+  card is not repeated within the current session.
+- The review is noted in the technical audit as `POST /cards/review`.
+
+```
+POST /app/v1/cards/00000000-0000-4000-8000-000000000101/review
+{"score": 5, "reviewed_at": "2026-01-02T20:59:00+09:00", "seen_last_reviewed": null}
+
+200 {"card": {"block": {"uuid": "…0101", "content": "uno #card\ncard-last-interval:: 4.2\n…",
+                        "text": "uno #card", …, "children": [{"text": "one", …}]},
+              "page": "cards/lang/words",
+              "state": {"interval": 4.2, "repeats": 1, "ease": 2.6,
+                        "next": "2026-01-06T15:59:00.000Z",
+                        "last_reviewed": "2026-01-02T11:59:00.000Z", "last_score": 5},
+              "is_new": false},
+     "resolved": {}}
+```
+
 - **The matrix is read-only in v1.** Logseq keeps it in memory, saves it when
   a review session ends and overwrites the whole file, so a server-side write
   would just be lost. The cost: inside a Logseq session each answer nudges the
@@ -399,8 +453,8 @@ Porting traps, each pinned by a test against values Logseq itself wrote
   Intervals from the app may differ by a few percent from what Logseq would
   give; the matrix learns only from reviews done in Logseq.
 - Open: whether the matrix's `:file/content` refreshes on the server's Logseq
-  after a review elsewhere and a sync. If not, the server reads the file from
-  disk (read-only).
+  after a review elsewhere and a sync (it is present there). If not, the
+  server reads the file from disk (read-only).
 
 ### Not in v1
 
@@ -415,4 +469,4 @@ Each step is its own PR with tests:
    SQLite, `kvali devices`.
 3. Read endpoints.
 4. Writes: lock, read-back, blacklist on writes, idempotency.
-5. `kvali pair` and `POST /pair` (done), agents overview, cards.
+5. `kvali pair` and `POST /pair` (done), cards (done), agents overview.
