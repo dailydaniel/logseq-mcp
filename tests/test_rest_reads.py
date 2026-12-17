@@ -211,7 +211,7 @@ def test_open_tasks_by_default_sorted_by_priority_then_date(api) -> None:
     fix = body["tasks"][2]
     assert fix["page"] == "Jan 2nd, 2026" and fix["journal_day"] == "2026-01-02"
     assert fix["children"] == []
-    assert set(fix) == BLOCK_KEYS | {"page", "journal_day"}
+    assert set(fix) == BLOCK_KEYS | {"page", "journal_day", "area", "project"}
 
 
 def test_tasks_filter_by_area_and_project(api) -> None:
@@ -219,6 +219,12 @@ def test_tasks_filter_by_area_and_project(api) -> None:
     assert ids(get(api, "/app/v1/tasks", area="personal")[1]) == [uid(1), uid(12), uid(16)]
     assert ids(get(api, "/app/v1/tasks", project="acme")[1]) == [uid(11)]
     assert ids(get(api, "/app/v1/tasks", project="other")[1]) == []
+
+
+def test_tasks_carry_their_area_and_project(api) -> None:
+    by_id = {t["uuid"]: t for t in get(api, "/app/v1/tasks")[1]["tasks"]}
+    assert (by_id[uid(11)]["area"], by_id[uid(11)]["project"]) == ("work", "acme")
+    assert {(by_id[u]["area"], by_id[u]["project"]) for u in (uid(1), uid(12), uid(16))} == {("personal", None)}
 
 
 def test_tasks_filter_by_marker_and_priority(api) -> None:
