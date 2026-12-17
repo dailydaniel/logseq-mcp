@@ -431,6 +431,11 @@ class Reader:
             task = self._as_task(norm)
             if prio and task["priority"] != prio:
                 continue
+            # For grouping in the app: work or personal, and the worklog project
+            # (`<namespace>/<slug>/…` → slug; the first one if several).
+            projects = sorted(n[len(ns) + 1:].split("/")[0] for n in names if n.startswith(ns + "/"))
+            task["area"] = "work" if under(names, ns) else "personal"
+            task["project"] = projects[0] if projects else None
             tasks.append(task)
 
         rank = {"A": 0, "B": 1, "C": 2}
