@@ -367,6 +367,17 @@ def test_due_bad_limit(api, limit):
     assert r.status_code == 400 and err(r) == "bad_request"
 
 
+def test_review_with_state_out_of_range_is_422_not_500(api, graph):
+    words = graph.page("cards/lang/words")
+    graph.block(words, "ocho #card\ncard-last-interval:: 4000\ncard-repeats:: 30\ncard-ease-factor:: 2.6\n"
+                       "card-next-schedule:: 2025-12-01T00:00:00.000Z\n"
+                       "card-last-reviewed:: 2025-11-01T00:00:00.000Z\ncard-last-score:: 5", n=140)
+    before = graph.block_by_uuid(uid(140)).content
+    r = review(api, 140, score=5, seen="2025-11-01T00:00:00.000Z")
+    assert r.status_code == 422 and err(r) == "unsupported", r.text
+    assert graph.block_by_uuid(uid(140)).content == before
+
+
 def test_review_a_new_card(api, graph):
     r = review(api, 101, score=5)
     assert r.status_code == 200, r.text

@@ -195,6 +195,9 @@ class Cards:
         if reviewed_at < EARLIEST:
             raise BadRequest("reviewed_at is before 2000")
         async with write_lock():
+            # Settings first: the block is read as late as possible before the write, so a
+            # Logseq edit made meanwhile is less likely to be overwritten.
+            matrix, settings = await self._settings()
             reader = self._reader()
             raw, _ = await reader.writable_block(uuid)
             if not await self._is_card(uuid):
@@ -208,8 +211,12 @@ class Cards:
             if not srs.same_instant(last, seen):
                 current = (await self._answer(reader, uuid))["card"]
                 raise Conflict(current, "the card was reviewed elsewhere since the app read it")
-            matrix, settings = await self._settings()
-            new = srs.review(props, score, reviewed_at, matrix, settings, self.tz)
+            try:
+                new = srs.review(props, score, reviewed_at, matrix, settings, self.tz)
+            except (OverflowError, RecursionError):
+                # Hand-made state (dozens of repeats) can make Logseq's own formula blow up.
+                # A 5xx would make the app retry forever and hold its queue: refuse instead.
+                raise Unprocessable("unsupported", "the card's state is out of range for the schedule formula") from None
             try:
                 target = srs.set_card_props(content, new)
             except srs.Unwritable as exc:

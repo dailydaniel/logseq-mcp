@@ -258,7 +258,9 @@ def review(
 
 
 def card_props(props: dict[str, str]) -> dict[str, str]:
-    """The `card-*` properties, keys lowercased (first one wins)."""
+    """The `card-*` properties, keys lowercased. Of keys that differ only in case the first
+    wins; a key repeated on several lines arrives here already last-wins (`parse_properties`).
+    Either way a review rewrites all six, so the duplicates go."""
     out: dict[str, str] = {}
     for k, v in props.items():
         key = k.lower()
