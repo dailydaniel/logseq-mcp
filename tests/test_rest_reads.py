@@ -211,7 +211,7 @@ def test_open_tasks_by_default_sorted_by_priority_then_date(api) -> None:
     fix = body["tasks"][2]
     assert fix["page"] == "Jan 2nd, 2026" and fix["journal_day"] == "2026-01-02"
     assert fix["children"] == []
-    assert set(fix) == BLOCK_KEYS | {"page", "journal_day", "area", "project"}
+    assert set(fix) == BLOCK_KEYS | {"page", "journal_day", "area", "project", "category"}
 
 
 def test_tasks_filter_by_area_and_project(api) -> None:
@@ -225,6 +225,26 @@ def test_tasks_carry_their_area_and_project(api) -> None:
     by_id = {t["uuid"]: t for t in get(api, "/app/v1/tasks")[1]["tasks"]}
     assert (by_id[uid(11)]["area"], by_id[uid(11)]["project"]) == ("work", "acme")
     assert {(by_id[u]["area"], by_id[u]["project"]) for u in (uid(1), uid(12), uid(16))} == {("personal", None)}
+
+
+def test_personal_tasks_carry_the_owners_category_tag(api, graph) -> None:
+    tasks = graph.page("Tasks")
+    health = graph.block(tasks, "#_life/health", n=70)
+    graph.block(tasks, "TODO walk", parent=health.id, n=71)
+    plan = graph.block(tasks, "plan #_week_plan", n=72)
+    study = graph.block(tasks, "#_study", parent=plan.id, n=73)
+    graph.block(tasks, "TODO learn rust", parent=study.id, n=74)
+    both = graph.block(tasks, "#_study #_life", n=77)
+    graph.block(tasks, "TODO two tags", parent=both.id, n=78)
+    agents = graph.block(tasks, "#_agents/claude/x #_worklog", n=75)
+    graph.block(tasks, "TODO agent chore", parent=agents.id, n=76)
+    by_id = {t["uuid"]: t for t in get(api, "/app/v1/tasks")[1]["tasks"]}
+    assert by_id[uid(71)]["category"] == "life"
+    assert by_id[uid(74)]["category"] == "study"  # the week plan tag is not a category
+    assert by_id[uid(76)]["category"] is None  # nor are the agents' and worklog tags
+    assert by_id[uid(78)]["category"] == "life"  # several: the first alphabetically
+    assert by_id[uid(12)]["category"] is None
+    assert by_id[uid(11)]["category"] is None  # work tasks have a project instead
 
 
 def test_tasks_filter_by_marker_and_priority(api) -> None:
@@ -249,7 +269,7 @@ def test_bad_task_filters_are_400(api, params) -> None:
 def test_today_gathers_journal_queries_and_due_cards(api) -> None:
     status, body = get(api, "/app/v1/today", date="2026-01-02")
     assert status == 200
-    assert set(body) == {"date", "journal", "week_plan", "now", "cards_due", "resolved"}
+    assert set(body) == {"date", "journal", "week_plan", "plans", "now", "cards_due", "resolved"}
     assert body["date"] == "2026-01-02"
     assert body["journal"]["name"] == "Jan 2nd, 2026"
     assert [t["uuid"] for t in body["now"]] == [uid(16)]
@@ -258,10 +278,89 @@ def test_today_gathers_journal_queries_and_due_cards(api) -> None:
     assert body["cards_due"] == 2
 
 
+def _plan_graph(g) -> None:
+    """A week plan on Jan 1st: groups of inline tasks and ((refs)) to tasks elsewhere."""
+    journal = g.page("Jan 1st, 2026", journal_day=20260101)
+    tasks = g.page("Tasks")
+    g.block(tasks, "TODO [#A] Ship the thing", n=40)
+    g.block(tasks, "LATER read paper", n=41)
+    g.block(tasks, "just a note", n=42)
+    root = g.block(journal, "plan for week #_week_plan", n=50)
+    work = g.block(journal, "#_work/acme", parent=root.id, n=51)
+    g.block(journal, f"(({uid(40)}))", parent=work.id, n=52)
+    g.block(journal, "TODO [#B] inline plan task", parent=work.id, n=53)
+    g.block(journal, "a plain note in the plan", parent=work.id, n=54)
+    study = g.block(journal, "#_study", parent=root.id, n=55)
+    g.block(journal, f"(({uid(41)}))", parent=study.id, n=56)
+    g.block(journal, f"(({uid(42)}))", parent=study.id, n=57)  # not a task
+    g.block(journal, f"(({uid(30)}))", parent=study.id, n=58)  # a task on a hidden page
+    life = g.block(journal, "#_life", parent=root.id, n=59)
+    g.block(journal, f"(({uid(30)}))", parent=life.id, n=60)  # only hidden: no group
+    g.block(journal, "DOING loose task", parent=root.id, n=61)
+    g.block(journal, f"(({uid(40).upper()}))\nid:: {uid(63)}", parent=study.id, n=63)  # upper case, with id::
+    hidden = g.block(journal, "#_work/acme about [[secret]]", parent=root.id, n=64)  # tainted group
+    g.block(journal, "TODO under a hidden group", parent=hidden.id, n=65)
+
+
+@pytest.fixture
+def plan_api(api, graph, config):
+    _plan_graph(graph)
+    config.queries["week_plan"] = CompiledQuery(
+        name="week_plan", description="", kind="datalog",
+        query="[:find (pull ?b [*]) :where ;fake-plan]",
+        rules=None, inputs=[], register_as_tool=True, resolve_block_refs=None,
+    )
+    return api
+
+
+def test_today_has_the_week_plan_in_groups_with_ref_tasks_resolved(plan_api) -> None:
+    body = get(plan_api, "/app/v1/today", date="2026-01-02")[1]
+    [plan] = body["plans"]
+    assert (plan["uuid"], plan["page"], plan["journal_day"]) == (uid(50), "Jan 1st, 2026", "2026-01-01")
+    assert [(i["uuid"], i["task"]["uuid"]) for i in plan["items"]] == [(uid(61), uid(61))]
+    assert [g["text"] for g in plan["groups"]] == ["#_work/acme", "#_study"]
+    work, study = plan["groups"]
+    assert work["tags"] == ["_work/acme"]
+    assert [(i["uuid"], i["task"]["uuid"]) for i in work["items"]] == [(uid(52), uid(40)), (uid(53), uid(53))]
+    ref = work["items"][0]["task"]
+    assert (ref["marker"], ref["priority"], ref["text"], ref["page"]) == ("TODO", "A", "Ship the thing", "Tasks")
+    inline = work["items"][1]["task"]
+    assert set(inline) == BLOCK_KEYS | {"page", "journal_day"}
+    assert (inline["page"], inline["journal_day"]) == ("Jan 1st, 2026", "2026-01-01")
+    assert [(i["uuid"], i["task"]["uuid"]) for i in study["items"]] == [(uid(56), uid(41)), (uid(63), uid(40))]
+    assert uid(65) not in str(body["plans"])
+    # The old flat list stays as it was: only the plan's own tasks.
+    assert {t["uuid"] for t in body["week_plan"]} == {uid(53), uid(61)}
+
+
+def test_a_later_mention_of_the_tag_does_not_hide_the_plan(plan_api, graph) -> None:
+    jan2 = next(p.id for p in graph.pages.values() if p.name == "Jan 2nd, 2026")
+    graph.block(jan2, "remember to update [[_week_plan]]", n=80)
+    [plan] = get(plan_api, "/app/v1/today", date="2026-01-02")[1]["plans"]
+    assert plan["uuid"] == uid(50)
+
+
+def test_a_plan_line_that_is_a_task_is_its_own_item(plan_api, graph) -> None:
+    day = graph.page("Jan 5th, 2026", journal_day=20260105)
+    root = graph.block(day, "TODO [#A] the one thing this week #_week_plan", n=81)
+    graph.block(day, "TODO a step of it", parent=root.id, n=82)
+    [plan] = get(plan_api, "/app/v1/today", date="2026-01-05")[1]["plans"]
+    assert [i["task"]["uuid"] for i in plan["items"]] == [uid(81), uid(82)] and plan["groups"] == []
+
+
+def test_a_hidden_plan_day_or_no_query_means_no_plans(plan_api, config) -> None:
+    config.blacklist.pages = ["secret", "Jan 1st, 2026"]
+    assert get(plan_api, "/app/v1/today", date="2026-01-02")[1]["plans"] == []
+    config.blacklist.pages = ["secret"]
+    del config.queries["week_plan"]
+    assert get(plan_api, "/app/v1/today", date="2026-01-02")[1]["plans"] == []
+
+
 def test_today_without_a_journal_or_queries(api, config) -> None:
     config.queries = {}
     _, body = get(api, "/app/v1/today", date="2026-01-03")
     assert body["journal"] is None and body["week_plan"] == [] and body["now"] == []
+    assert body["plans"] == []
 
 
 def test_today_defaults_to_the_server_date(api) -> None:

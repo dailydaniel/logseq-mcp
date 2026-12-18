@@ -257,6 +257,9 @@ class FakeLogseq:
         return [self.blocks[i].content for i in self.top[p.id]] if p else []
 
     def _query(self, dq: str) -> list:
+        if ':block/name "_week_plan"' in dq and ":find ?d" in dq:  # days with a week plan tag
+            return [[d] for d in sorted({self.pages[b.page].journal_day for b in self.blocks.values()
+                                         if "_week_plan" in self._refs(b) and self.pages[b.page].journal_day})]
         m = re.search(r"\[\(str \?u\) \?s\] \[\(contains\? #\{([^}]*)\} \?s\)\]", dq)
         if m:  # blocks by uuid
             wanted = set(re.findall(r'"([^"]+)"', m.group(1)))
@@ -294,6 +297,13 @@ class FakeLogseq:
             flags = re.IGNORECASE if pattern.startswith("(?i)") else 0
             rx = re.compile(pattern.removeprefix("(?i)"), flags)
             return [[self._pulled(b)] for b in self.blocks.values() if rx.search(b.content)]
+        if ";fake-plan" in dq:  # the week_plan query: plan blocks and their descendants
+            def descendants(b: Block):
+                yield b
+                for c in b.children:
+                    yield from descendants(self.blocks[c])
+            roots = [b for b in self.blocks.values() if "_week_plan" in self._refs(b)]
+            return [[self._pulled(d)] for r in roots for d in descendants(r)]
         m = re.search(r";fake-(marker|nopage) (\w+)", dq)
         if m:  # a configured query in tests; `nopage` pulls no :block/page
             return [[self._pulled(b, page=m.group(1) == "marker")] for b in self.blocks.values()
