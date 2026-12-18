@@ -257,6 +257,9 @@ class FakeLogseq:
         return [self.blocks[i].content for i in self.top[p.id]] if p else []
 
     def _query(self, dq: str) -> list:
+        if ':block/name "_week_plan"' in dq and ":find ?d" in dq:  # days with a week plan tag
+            return [[d] for d in sorted({self.pages[b.page].journal_day for b in self.blocks.values()
+                                         if "_week_plan" in self._refs(b) and self.pages[b.page].journal_day})]
         m = re.search(r"\[\(str \?u\) \?s\] \[\(contains\? #\{([^}]*)\} \?s\)\]", dq)
         if m:  # blocks by uuid
             wanted = set(re.findall(r'"([^"]+)"', m.group(1)))

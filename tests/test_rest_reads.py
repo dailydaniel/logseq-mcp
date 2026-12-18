@@ -234,12 +234,15 @@ def test_personal_tasks_carry_the_owners_category_tag(api, graph) -> None:
     plan = graph.block(tasks, "plan #_week_plan", n=72)
     study = graph.block(tasks, "#_study", parent=plan.id, n=73)
     graph.block(tasks, "TODO learn rust", parent=study.id, n=74)
+    both = graph.block(tasks, "#_study #_life", n=77)
+    graph.block(tasks, "TODO two tags", parent=both.id, n=78)
     agents = graph.block(tasks, "#_agents/claude/x #_worklog", n=75)
     graph.block(tasks, "TODO agent chore", parent=agents.id, n=76)
     by_id = {t["uuid"]: t for t in get(api, "/app/v1/tasks")[1]["tasks"]}
     assert by_id[uid(71)]["category"] == "life"
     assert by_id[uid(74)]["category"] == "study"  # the week plan tag is not a category
     assert by_id[uid(76)]["category"] is None  # nor are the agents' and worklog tags
+    assert by_id[uid(78)]["category"] == "life"  # several: the first alphabetically
     assert by_id[uid(12)]["category"] is None
     assert by_id[uid(11)]["category"] is None  # work tasks have a project instead
 
@@ -294,6 +297,9 @@ def _plan_graph(g) -> None:
     life = g.block(journal, "#_life", parent=root.id, n=59)
     g.block(journal, f"(({uid(30)}))", parent=life.id, n=60)  # only hidden: no group
     g.block(journal, "DOING loose task", parent=root.id, n=61)
+    g.block(journal, f"(({uid(40).upper()}))\nid:: {uid(63)}", parent=study.id, n=63)  # upper case, with id::
+    hidden = g.block(journal, "#_work/acme about [[secret]]", parent=root.id, n=64)  # tainted group
+    g.block(journal, "TODO under a hidden group", parent=hidden.id, n=65)
 
 
 @pytest.fixture
@@ -321,9 +327,25 @@ def test_today_has_the_week_plan_in_groups_with_ref_tasks_resolved(plan_api) -> 
     inline = work["items"][1]["task"]
     assert set(inline) == BLOCK_KEYS | {"page", "journal_day"}
     assert (inline["page"], inline["journal_day"]) == ("Jan 1st, 2026", "2026-01-01")
-    assert [(i["uuid"], i["task"]["uuid"]) for i in study["items"]] == [(uid(56), uid(41))]
+    assert [(i["uuid"], i["task"]["uuid"]) for i in study["items"]] == [(uid(56), uid(41)), (uid(63), uid(40))]
+    assert uid(65) not in str(body["plans"])
     # The old flat list stays as it was: only the plan's own tasks.
     assert {t["uuid"] for t in body["week_plan"]} == {uid(53), uid(61)}
+
+
+def test_a_later_mention_of_the_tag_does_not_hide_the_plan(plan_api, graph) -> None:
+    jan2 = next(p.id for p in graph.pages.values() if p.name == "Jan 2nd, 2026")
+    graph.block(jan2, "remember to update [[_week_plan]]", n=80)
+    [plan] = get(plan_api, "/app/v1/today", date="2026-01-02")[1]["plans"]
+    assert plan["uuid"] == uid(50)
+
+
+def test_a_plan_line_that_is_a_task_is_its_own_item(plan_api, graph) -> None:
+    day = graph.page("Jan 5th, 2026", journal_day=20260105)
+    root = graph.block(day, "TODO [#A] the one thing this week #_week_plan", n=81)
+    graph.block(day, "TODO a step of it", parent=root.id, n=82)
+    [plan] = get(plan_api, "/app/v1/today", date="2026-01-05")[1]["plans"]
+    assert [i["task"]["uuid"] for i in plan["items"]] == [uid(81), uid(82)] and plan["groups"] == []
 
 
 def test_a_hidden_plan_day_or_no_query_means_no_plans(plan_api, config) -> None:

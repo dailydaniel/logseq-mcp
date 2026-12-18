@@ -39,6 +39,12 @@ OPEN_MARKERS = ("TODO", "DOING", "NOW", "LATER", "WAITING")
 # The tag that starts a week plan (the `week_plan` query finds its latest day).
 WEEK_PLAN_TAG = "_week_plan"
 _REF_ONLY_RE = re.compile(r"^\(\(([0-9a-fA-F-]{36})\)\)$")
+# Journal days with a block tagged #_week_plan; the newest few are tried for a plan.
+_PLAN_DAYS_QUERY = (
+    f'[:find ?d :where [?t :block/name "{WEEK_PLAN_TAG}"] [?b :block/refs ?t] '
+    "[?b :block/page ?p] [?p :block/journal-day ?d]]"
+)
+_PLAN_DAYS_TRIED = 4
 SEARCH_LIMIT = 50
 SEARCH_LIMIT_MAX = 200
 QUERY_MAX = 200
@@ -98,6 +104,7 @@ class Reader:
         self._bl: Optional[Blacklist] = None
         self._page_names: dict[int, tuple[Optional[str], Optional[str]]] = {}
         self._resolved: dict[str, Optional[dict]] = {}
+        self._pages: dict[str, dict] = {}  # page() answers by the name asked for
 
     # -- shared -------------------------------------------------------------
 
@@ -216,6 +223,8 @@ class Reader:
     # -- pages ----------------------------------------------------------------
 
     async def page(self, name: str) -> dict:
+        if name in self._pages:  # /today reads the plan's day, often today's journal too
+            return self._pages[name]
         bl = await self.blacklist()
         wanted = (name or "").strip()
         if not wanted or bl.is_page_excluded(wanted):
@@ -245,13 +254,14 @@ class Reader:
         if bl.active:
             norms = bl.filter_blocks(norms)
         blocks = [to_block(n) for n in norms]
-        return {
+        self._pages[name] = {
             "name": page_name,
             "journal_day": _page_entity_day(entity),
             "properties": properties,
             "blocks": blocks,
             "resolved": await self.resolved(blocks),
         }
+        return self._pages[name]
 
     @staticmethod
     def _is_pre_block(raw: dict) -> bool:
@@ -459,10 +469,13 @@ class Reader:
 
     @staticmethod
     def _category(names: set[str], meta: set[str]) -> Optional[str]:
-        """The first `_<name>` path ref outside the meta namespaces, as `<name>`."""
-        skip = {m.split("/")[0] for m in meta}
-        roots = sorted({n.split("/")[0] for n in names if n.startswith("_") and len(n) > 1} - skip)
-        return roots[0][1:] if roots else None
+        """`<name>` of the alphabetically first `_<name>[/…]` path ref (a tag on the task,
+        an ancestor or its page) outside the meta namespaces."""
+        cands = sorted(
+            n for n in names
+            if n.startswith("_") and len(n) > 1 and not any(n == m or n.startswith(m + "/") for m in meta)
+        )
+        return cands[0][1:].split("/")[0] if cands else None
 
     @staticmethod
     def _markers(value: Optional[str]) -> list[str]:
@@ -504,29 +517,38 @@ class Reader:
     async def plans(self) -> list[dict]:
         """The latest week plan as it is written: groups of tasks, in page order.
 
-        The configured `week_plan` query finds the plan's day; the plan is then read
-        from that journal page, behind the blacklist like any page. A block tagged
-        `#_week_plan` (not inside another one) is a plan. Its children are groups
-        (`#_work/dynamo`, `#_study`) or tasks. A group's items are its descendants
-        that are tasks, or that are only a `((ref))` to a task elsewhere — shown as
-        that task. Hidden tasks, plain notes and empty groups are left out.
+        On only when the `week_plan` query is configured. The newest journal days with a
+        block tagged `#_week_plan` are tried in turn, and the first that holds a plan with
+        tasks in it wins (a mere mention of the tag on a later day does not hide the plan).
+        The day is read like any page, behind the blacklist. A block tagged `#_week_plan`
+        (not inside another one) is a plan. Its children are groups (`#_work/dynamo`,
+        `#_study`) or tasks; a plan line that is itself a task is its own item. A group's
+        items are its descendants that are tasks, or that are only a `((ref))` to a task
+        elsewhere — shown as that task. Hidden tasks, plain notes, empty groups and empty
+        plans are left out.
         """
         if self.config.queries.get("week_plan") is None:
             return []
-        rows = await q.run_compiled(self.backend, self.config.queries["week_plan"])
-        raws = q.flatten_pull_rows(rows if isinstance(rows, list) else [])
-        days = {
-            (norm.get("journal_day_iso") or "", norm["page"])
-            for _, norm in await self._visible(raws) if self._tags_plan(norm.get("tags"), norm.get("page_refs"))
-        }
-        if not days:
-            return []
-        _, name = max(days)
-        try:
-            page = await self.page(name)
-        except NotFound:
-            return []
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_PLAN_DAYS_QUERY]))
+        days = sorted({r[0] for r in rows if isinstance(r, list) and r and isinstance(r[0], int)}, reverse=True)
+        for jd in days[:_PLAN_DAYS_TRIED]:
+            try:
+                day = datetime.date(jd // 10000, jd // 100 % 100, jd % 100)
+            except ValueError:
+                continue
+            name = await journal_page(self.backend, day)
+            if name is None:
+                continue
+            try:
+                page = await self.page(name)
+            except NotFound:
+                continue
+            plans = await self._plans_on(page)
+            if plans:
+                return plans
+        return []
 
+    async def _plans_on(self, page: dict) -> list[dict]:
         roots: list[dict] = []
 
         def find(blocks: list[dict]) -> None:
@@ -540,7 +562,7 @@ class Reader:
 
         find(page["blocks"])
         targets = await self._ref_targets([
-            u for r in roots for b in self._descendants(r["children"])
+            u for r in roots for b in self._descendants([r])
             for u in [self._ref_only(b)] if u
         ])
 
@@ -560,18 +582,22 @@ class Reader:
         for root in roots:
             loose: list[dict] = []
             groups: list[dict] = []
-            for child in root["children"]:
-                if child["redacted"]:
-                    continue
-                if item(child):
-                    loose.extend(items([child]))
-                    continue
-                found = items(child["children"])
-                if found:
-                    groups.append({"uuid": child["uuid"], "text": child["text"],
-                                   "tags": child["refs"]["tags"], "items": found})
-            plans.append({"uuid": root["uuid"], "text": root["text"], "page": page["name"],
-                          "journal_day": page["journal_day"], "items": loose, "groups": groups})
+            if item(root):  # `TODO … #_week_plan`: the plan line is a task, with its subtasks
+                loose = items([root])
+            else:
+                for child in root["children"]:
+                    if child["redacted"]:
+                        continue
+                    if item(child):
+                        loose.extend(items([child]))
+                        continue
+                    found = items(child["children"])
+                    if found:
+                        groups.append({"uuid": child["uuid"], "text": child["text"],
+                                       "tags": child["refs"]["tags"], "items": found})
+            if loose or groups:
+                plans.append({"uuid": root["uuid"], "text": root["text"], "page": page["name"],
+                              "journal_day": page["journal_day"], "items": loose, "groups": groups})
         return plans
 
     @staticmethod
