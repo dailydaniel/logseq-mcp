@@ -294,6 +294,13 @@ class FakeLogseq:
             flags = re.IGNORECASE if pattern.startswith("(?i)") else 0
             rx = re.compile(pattern.removeprefix("(?i)"), flags)
             return [[self._pulled(b)] for b in self.blocks.values() if rx.search(b.content)]
+        if ";fake-plan" in dq:  # the week_plan query: plan blocks and their descendants
+            def descendants(b: Block):
+                yield b
+                for c in b.children:
+                    yield from descendants(self.blocks[c])
+            roots = [b for b in self.blocks.values() if "_week_plan" in self._refs(b)]
+            return [[self._pulled(d)] for r in roots for d in descendants(r)]
         m = re.search(r";fake-(marker|nopage) (\w+)", dq)
         if m:  # a configured query in tests; `nopage` pulls no :block/page
             return [[self._pulled(b, page=m.group(1) == "marker")] for b in self.blocks.values()

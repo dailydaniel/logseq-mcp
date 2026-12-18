@@ -3,7 +3,7 @@
 **Status: design contract, partly implemented** (steps 2–4 of §7, pairing
 and cards from step 5: the listener, device tokens, `kvali devices`,
 `kvali pair`, `POST /pair`, `GET /meta`, the read endpoints, the owner's writes
-and flashcards; server 0.17.0; the agents overview is not built yet). It
+and flashcards; server 0.18.0; the agents overview is not built yet). It
 describes the REST layer next to the MCP endpoint so a native phone app
 (Kvali) can read and edit the graph. Implementation lands in small steps, each
 in its own PR; this file changes with them.
@@ -220,6 +220,17 @@ Page {
 
 Task = Block + { page: string, journal_day: "YYYY-MM-DD" | null }   // no children
 
+Plan {                          // a week plan as written: groups of tasks, in page order
+  uuid:        string           // the block tagged #_week_plan
+  text:        string
+  page:        string
+  journal_day: "YYYY-MM-DD" | null
+  items:       [PlanItem]       // tasks right under the plan, outside any group
+  groups:      [{ uuid, text, tags: [string], items: [PlanItem] }]   // `#_work/dynamo`, `#_study`
+}
+PlanItem { uuid: string,        // the line in the plan
+           task: Task }         // that line itself, or the task its lone ((ref)) points to
+
 Card {
   block:   Block                // question = text (the #card tag stays in it), answer = children
   page:    string               // the card's page = its deck
@@ -254,11 +265,11 @@ refs are left out; the app shows a placeholder for them.
 
 | Call | Does |
 | --- | --- |
-| `GET /app/v1/today?date=` | `{date, journal: Page\|null, week_plan: [Task], now: [Task], cards_due: int, resolved}`; `date` defaults to the server's today. `week_plan` and `now` are the blocks with a marker from the configured `week_plan` and `now` queries (`[]` if a query is not configured). `cards_due` counts `#card` blocks due now by Logseq's own rule: never reviewed, an unparseable schedule, or a schedule already past |
+| `GET /app/v1/today?date=` | `{date, journal: Page\|null, week_plan: [Task], plans: [Plan], now: [Task], cards_due: int, resolved}`; `date` defaults to the server's today. `week_plan` and `now` are the blocks with a marker from the configured `week_plan` and `now` queries (`[]` if a query is not configured). `plans` is the latest week plan as written (0.18): the `week_plan` query finds its day, the plan is read from that journal page behind the blacklist; each block tagged `#_week_plan` (not inside another one) is a plan, its children are groups or tasks, a group's items are its descendants that are tasks or only a `((ref))` to a visible task elsewhere. Plain notes, hidden tasks and empty groups are left out; `[]` without the query or when the plan's day is hidden. `cards_due` counts `#card` blocks due now by Logseq's own rule: never reviewed, an unparseable schedule, or a schedule already past |
 | `GET /app/v1/pages/{name}` | a whole Page; the name may contain `/` (namespaces) or be URL-encoded; `YYYY-MM-DD` means that day's journal (400 if not a real date) |
 | `GET /app/v1/blocks/{uuid}` | `{block, page, path: [{uuid, text}], resolved}` — the block with children; `path` runs from the top-level ancestor down to the parent |
 | `GET /app/v1/search?q=&limit=` | `{hits: [{block, page, journal_day}], resolved}` — `q` (2–200 chars) is plain text, matched case-insensitively against block content; newest journals first, then pages by name; `limit` 1–200, default 50; hits come without children |
-| `GET /app/v1/tasks?marker=TODO,DOING&priority=&project=&area=work\|personal` | `{tasks: [Task], resolved}` — all matches at once. Default markers: `TODO,DOING,NOW,LATER,WAITING`. `area=work`: the task, an ancestor or its page references the worklog namespace page (`[worklog].namespace`, default `_work`) or a page under it; `area=personal`: the rest. `project=<slug>`: the same test for `<namespace>/<slug>`. Each task here also carries `area` (`work`\|`personal`) and `project` (the slug, the first one if several; `null` outside work) for grouping. Sorted by priority, then the earliest of scheduled/deadline, then page |
+| `GET /app/v1/tasks?marker=TODO,DOING&priority=&project=&area=work\|personal` | `{tasks: [Task], resolved}` — all matches at once. Default markers: `TODO,DOING,NOW,LATER,WAITING`. `area=work`: the task, an ancestor or its page references the worklog namespace page (`[worklog].namespace`, default `_work`) or a page under it; `area=personal`: the rest. `project=<slug>`: the same test for `<namespace>/<slug>`. Each task here also carries `area` (`work`\|`personal`), `project` (the slug, the first one if several; `null` outside work) and, outside work, `category` (0.18: the first `_<name>` page among the task's path refs — `#_study`, `#_life/health` → `study`, `life` — leaving out the worklog namespace, the agents' namespace, the worklog root tag and `_week_plan`; `null` if none, and for work tasks) for grouping. Sorted by priority, then the earliest of scheduled/deadline, then page |
 
 Blacklist on reads: a hidden page, or a block that is tainted (it, an ancestor
 or its page references a blacklisted page), answers **404** when asked for
