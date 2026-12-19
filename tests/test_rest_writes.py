@@ -542,6 +542,59 @@ def test_task_expect_no_marker(api, graph):
     assert graph.block_by_uuid(uid(24)).content == f"TODO Quote: (({uid(21)}))"
 
 
+# -- referenced blocks get a persisted id ----------------------------------------
+
+UPSERT = "logseq.Editor.upsertBlockProperty"
+MISSING = "00000000-0000-4000-8000-000000000999"
+
+
+def upserts(graph) -> list:
+    return [args for method, args in graph.writes if method == UPSERT]
+
+
+def test_a_reference_gives_the_block_a_persisted_id(api, graph):
+    assert journal(api, text=f"see (({uid(1)}))").status_code == 201
+    assert upserts(graph) == [[uid(1), "id", uid(1)]]
+    assert graph.block_by_uuid(uid(1)).content.endswith(f"\nid:: {uid(1)}")
+
+
+def test_a_block_that_has_an_id_is_left_as_it_is(api, graph):
+    graph.block_by_uuid(uid(12)).content += f"\nid:: {uid(12)}"
+    before = graph.block_by_uuid(uid(12)).content
+    assert journal(api, text=f"see (({uid(12)})) and (({uid(12).upper()}))").status_code == 201
+    assert upserts(graph) == []
+    assert graph.block_by_uuid(uid(12)).content == before
+
+
+def test_missing_and_properties_blocks_are_not_touched(api, graph):
+    assert journal(api, text=f"(({MISSING})) and (({uid(20)}))").status_code == 201
+    assert upserts(graph) == []
+
+
+def test_a_hidden_block_is_not_touched(api, graph):
+    before = graph.block_by_uuid(uid(30)).content
+    journal(api, text=f"see (({uid(30)}))")
+    assert upserts(graph) == []
+    assert graph.block_by_uuid(uid(30)).content == before
+
+
+def test_a_new_block_and_an_edit_persist_their_references_too(api, graph):
+    r = api.post("/app/v1/blocks", json={"client_id": NEW, "content": f"under (({uid(1)}))", "page": "Notes"})
+    assert r.status_code == 201
+    r = api.patch(f"/app/v1/blocks/{uid(2)}", json={"base": "DONE Old thing", "content": f"DONE Old thing (({uid(12)}))"})
+    assert r.status_code == 200
+    assert upserts(graph) == [[uid(1), "id", uid(1)], [uid(12), "id", uid(12)]]
+
+
+def test_a_failed_id_write_does_not_fail_the_note_and_a_retry_mends_it(api, graph):
+    graph.fail_on = UPSERT
+    assert journal(api, text=f"see (({uid(1)}))").status_code == 201
+    assert "id::" not in graph.block_by_uuid(uid(1)).content
+    graph.fail_on = None
+    assert journal(api, text=f"see (({uid(1)}))").status_code == 200
+    assert f"id:: {uid(1)}" in graph.block_by_uuid(uid(1)).content
+
+
 # -- audit, auth, lock ------------------------------------------------------------
 
 

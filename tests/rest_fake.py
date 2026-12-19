@@ -187,7 +187,7 @@ class FakeLogseq:
         if method == "logseq.DB.datascriptQuery":
             return self._query(args[0])
         if method in ("logseq.Editor.appendBlockInPage", "logseq.Editor.updateBlock",
-                      "logseq.Editor.createPage"):
+                      "logseq.Editor.createPage", "logseq.Editor.upsertBlockProperty"):
             self.writes.append((method, args))
             return getattr(self, "_" + method.rsplit(".", 1)[1])(*args)
         raise AssertionError(f"unexpected call {method}")
@@ -232,6 +232,16 @@ class FakeLogseq:
             content = f"{content}\n{old_log.group(0)}"
         if not self.drop_writes:
             b.content = content
+        return None
+
+    def _upsertBlockProperty(self, uuid: str, key: str, value: Any) -> Any:
+        b = self._by_uuid(uuid)
+        if b is None:
+            return {"error": f"block {uuid} does not exist"}
+        line = re.compile(rf"^{re.escape(key)}:: .*$", re.M | re.I)
+        if not self.drop_writes:
+            b.content = line.sub(f"{key}:: {value}", b.content) if line.search(b.content) \
+                else f"{b.content}\n{key}:: {value}"
         return None
 
     def _createPage(self, name: str, properties: Optional[dict] = None,
@@ -296,7 +306,7 @@ class FakeLogseq:
         m = re.search(r'\(re-pattern "((?:[^"\\]|\\.)*)"\)', dq)
         if m and ":find ?name ?day" in dq:  # page names
             pattern = edn_format.loads(f'"{m.group(1)}"')
-            rx = re.compile(pattern.removeprefix("(?i)"), re.IGNORECASE)
+            rx = re.compile(pattern.removeprefix("(?i)"), re.IGNORECASE if pattern.startswith("(?i)") else 0)
             return [[p.name, p.journal_day or 0] for p in self.pages.values()
                     if rx.search(canon_page_name(p.name))]
         if m:  # search

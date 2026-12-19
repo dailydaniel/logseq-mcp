@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import unicodedata
 from typing import Optional
 
 from ..blacklist import Blacklist, canon_page_name, taint_query
@@ -425,7 +426,7 @@ class Reader:
 
     async def pages(self, query: str, limit: Optional[str]) -> dict:
         """Pages whose name contains `query`, for completing a `[[link]]`."""
-        text = (query or "").strip()
+        text = unicodedata.normalize("NFC", query or "").strip()
         if not text:
             raise BadRequest("q is required")
         if len(text) > QUERY_MAX:
