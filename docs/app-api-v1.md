@@ -3,7 +3,7 @@
 **Status: design contract, partly implemented** (steps 2–4 of §7, pairing
 and cards from step 5: the listener, device tokens, `kvali devices`,
 `kvali pair`, `POST /pair`, `GET /meta`, the read endpoints, the owner's writes
-and flashcards; server 0.19.0; the agents overview is not built yet). It
+and flashcards; server 0.19.1; the agents overview is not built yet). It
 describes the REST layer next to the MCP endpoint so a native phone app
 (Kvali) can read and edit the graph. Implementation lands in small steps, each
 in its own PR; this file changes with them.

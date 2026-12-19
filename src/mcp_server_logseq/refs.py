@@ -1,0 +1,68 @@
+"""Persisted ids for referenced blocks.
+
+In a file graph a block's uuid survives a re-index only through an `id::` line in
+its file. Logseq's editor writes that line when a reference is made by hand; a
+write through the plugin API does not, so a `((uuid))` this server writes would
+break on the next re-index unless the server writes the `id::` itself — through
+`upsertBlockProperty`, the call plugins use for the same purpose.
+
+Always best effort: the reference is already written and works until a
+re-index, so a failure here is logged, never raised.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any, Awaitable, Callable, Iterable
+
+log = logging.getLogger(__name__)
+
+Call = Callable[[str, list], Awaitable[Any]]
+
+BLOCK_REF_RE = re.compile(
+    r"\(\(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)\)"
+)
+_ID_LINE_RE = re.compile(r"^[ \t]*id::[ \t]*\S", re.IGNORECASE | re.MULTILINE)
+
+
+def block_ref_uuids(text: str) -> list[str]:
+    """The `((uuid))` references in `text`, lower-cased, each once, in order."""
+    return list(dict.fromkeys(u.lower() for u in BLOCK_REF_RE.findall(text or "")))
+
+
+def needs_id(raw: Any) -> bool:
+    """True for a block (a `getBlock` answer) with no persisted `id::` yet. A page's
+    properties block is left out, as Logseq's editor leaves it out."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("uuid"), str):
+        return False
+    if raw.get("preBlock?") or raw.get("pre-block?"):
+        return False
+    props = raw.get("properties")
+    if isinstance(props, dict) and props.get("id"):
+        return False
+    return not _ID_LINE_RE.search(raw.get("content") or "")
+
+
+async def ensure_id(call: Call, raw: Any) -> bool:
+    """Write `id::` on the block `raw` if it needs one; True if it was written.
+    Raises what `call` raises, or RuntimeError on an error answer."""
+    if not needs_id(raw):
+        return False
+    answer = await call("logseq.Editor.upsertBlockProperty", [raw["uuid"], "id", raw["uuid"]])
+    if isinstance(answer, dict) and "error" in answer:
+        raise RuntimeError(f"Logseq refused: {answer.get('error')}")
+    return True
+
+
+async def ensure_ids(call: Call, uuids: Iterable[str]) -> None:
+    """`ensure_id` for each block by uuid, looked up first; failures are logged.
+
+    For the MCP write paths, whose blocks the calling tool has already checked
+    (the edited block, the task whose status moved, a worklog task anchor)."""
+    for uuid in uuids:
+        try:
+            raw = await call("logseq.Editor.getBlock", [uuid, {"includeChildren": False}])
+            await ensure_id(call, raw)
+        except Exception as exc:  # best effort: the reference itself is written
+            log.warning("could not persist the id of referenced block %s: %s", uuid, exc)

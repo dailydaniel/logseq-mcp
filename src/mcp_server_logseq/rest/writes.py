@@ -28,13 +28,13 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
-import re
 from typing import Any, Optional
 
 from ..blacklist import canon_page_name
 from ..config import AppConfig
 from ..journal import default_journal_title
 from ..normalize import parse_marker
+from ..refs import block_ref_uuids, ensure_id
 from ..writelock import write_lock
 from ..writes import VERIFY_DELAY
 from .backend import Backend, BackendError
@@ -66,8 +66,6 @@ class Unprocessable(Exception):
 
 log = logging.getLogger(__name__)
 
-_BLOCK_REF_RE = re.compile(r"\(\(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)\)")
-_ID_LINE_RE = re.compile(r"^[ \t]*id::[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
 def _not_persisted() -> BackendError:
@@ -102,21 +100,18 @@ class Writer:
     async def _persist_ref_ids(self, content: str, own: str) -> None:
         """`id::` for each block `content` references that the app may see and that
         has none yet (a page's properties block excepted, as in Logseq)."""
-        wanted = dict.fromkeys(u.lower() for u in _BLOCK_REF_RE.findall(content or ""))
-        wanted.pop(own.lower(), None)
+        wanted = [u for u in block_ref_uuids(content) if u != own.lower()]
         if not wanted:
             return
         reader = self._reader()
         for uuid in wanted:
             try:
                 raw, _ = await reader.writable_block(uuid)
-                if raw.get("preBlock?") or raw.get("pre-block?") or _ID_LINE_RE.search(raw.get("content") or ""):
-                    continue
-                await self.backend.call("logseq.Editor.upsertBlockProperty", [raw["uuid"], "id", raw["uuid"]])
+                await ensure_id(self.backend.call, raw)
             except (NotFound, BadRequest):
                 continue  # hidden or missing: left alone
-            except BackendError as exc:
-                log.warning("App API: could not persist the id of referenced block %s: %s", uuid, exc.message)
+            except Exception as exc:  # best effort: the write stands
+                log.warning("App API: could not persist the id of referenced block %s: %s", uuid, exc)
 
     async def _read_back(self, uuid: str, written: str) -> dict:
         if self.settle:

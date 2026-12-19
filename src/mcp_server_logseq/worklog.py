@@ -45,6 +45,7 @@ from .client import LogseqClient
 from .config import AppConfig, WorklogCfg, _edn_dumps
 from .journal import today_journal_page
 from .normalize import parse_marker
+from .refs import ensure_ids
 
 
 class WorklogError(Exception):
@@ -374,6 +375,9 @@ async def add_journal_note(
             anchor_uuid = await _append_child(client, group_uuid, group_children, anchor_line)
             parent_children = []
         parent_uuid = anchor_uuid
+        # The anchor is a ((ref)): the task needs a persisted id to survive a re-index
+        # (also for anchors written before the server did this).
+        await ensure_ids(client.call, [task_uuid])
 
     # Level 4: the note itself. The signature goes inline, right after the time —
     # the same shape the audit log already uses (`09:01 [[byAgent]] wrote …`). It is

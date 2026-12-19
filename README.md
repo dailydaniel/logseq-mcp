@@ -352,6 +352,18 @@ indented, fully-keyed form.
   one transaction, read back; a task already open under the same tag (same text,
   ignoring case, links and priority) is skipped and reported with its uuid.
 
+### Block references keep working after a re-index
+In a file graph a block keeps its uuid across a re-index only through an `id::`
+line. Logseq's editor writes that line when you make a reference by hand; writes
+through its plugin API do not. So every `((uuid))` this server writes — an audit
+line (`edited block ((…))`, `moved task ((…))`, `added N tasks under ((…))`), a
+worklog task anchor, a block written from the app — gives the block it references
+an `id::` when it has none, with `upsertBlockProperty`. Like the two task channels
+above, this can write outside the agent namespace: the line lands in your own
+page when an agent moved a task in your journal. A page's properties block is
+left alone, and so is a block hidden by the blacklist. Best effort: a failure is
+logged and never fails the write.
+
 ### Worklog (today's journal; `[worklog].enabled`)
 An agent that does work should be able to say so where the rest of the work is
 recorded — the journal — in the same shape a human keeps by hand:

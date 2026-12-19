@@ -7,6 +7,10 @@ server (not Logseq slash commands). Reads/searches are never logged, and neither
 is the worklog channel — it already writes a visible, timestamped journal entry,
 so auditing it would only duplicate that line. Best-effort: a logging failure
 must not fail the underlying operation.
+
+A line that references a block (`edited block ((uuid))`) also gives that block a
+persisted `id::` (see refs.py): without it the reference would break on the next
+re-index. The tool that wrote has already checked the block.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from typing import Optional
 
 from .client import LogseqClient
 from .config import AppConfig
+from .refs import block_ref_uuids, ensure_ids
 
 # Re-exported: the journal primitives used to live here, and callers (including
 # tests) still import `default_journal_title` from this module.
@@ -39,5 +44,6 @@ async def log_write(
         agent = config.write.agent_write_prefix
         line = f"{now:%H:%M} [[{agent}]] {action} {ref}"
         await client.call("logseq.Editor.appendBlockInPage", [page, line])
+        await ensure_ids(client.call, block_ref_uuids(ref))
     except Exception:  # pragma: no cover - best-effort, never raises
         pass
