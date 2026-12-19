@@ -3,7 +3,7 @@
 **Status: design contract, partly implemented** (steps 2–4 of §7, pairing
 and cards from step 5: the listener, device tokens, `kvali devices`,
 `kvali pair`, `POST /pair`, `GET /meta`, the read endpoints, the owner's writes
-and flashcards; server 0.18.0; the agents overview is not built yet). It
+and flashcards; server 0.19.0; the agents overview is not built yet). It
 describes the REST layer next to the MCP endpoint so a native phone app
 (Kvali) can read and edit the graph. Implementation lands in small steps, each
 in its own PR; this file changes with them.
@@ -266,6 +266,7 @@ refs are left out; the app shows a placeholder for them.
 | Call | Does |
 | --- | --- |
 | `GET /app/v1/today?date=` | `{date, journal: Page\|null, week_plan: [Task], plans: [Plan], now: [Task], cards_due: int, resolved}`; `date` defaults to the server's today. `week_plan` and `now` are the blocks with a marker from the configured `week_plan` and `now` queries (`[]` if a query is not configured). `plans` is the latest week plan as written (0.18), only when the `week_plan` query is configured: the newest journal days (up to 4) with a block tagged `#_week_plan` are tried in turn and the first with a plan that has tasks wins, so a later mere mention of the tag does not hide the plan. The day is read like any page, behind the blacklist; each block tagged `#_week_plan` (not inside another one) is a plan, its children are groups or tasks (a plan line that is itself a task is its own item, with its subtasks), a group's items are its descendants that are tasks or only a `((ref))` to a visible task elsewhere (nested groups flatten into the top one). Plain notes, hidden tasks, empty groups and empty plans are left out; `[]` if none. `cards_due` counts `#card` blocks due now by Logseq's own rule: never reviewed, an unparseable schedule, or a schedule already past |
+| `GET /app/v1/pages?q=&limit=` | `{pages: [{name, journal_day}]}` (0.19) — pages whose name contains `q` (1–200 chars, plain text, case-insensitive), for completing a `[[link]]`: the name itself first, then names that start with `q`, then names with a word or namespace part that does, then the rest; within each, pages before journals, shorter names first. Hidden pages are left out; `limit` 1–100, default 20 |
 | `GET /app/v1/pages/{name}` | a whole Page; the name may contain `/` (namespaces) or be URL-encoded; `YYYY-MM-DD` means that day's journal (400 if not a real date) |
 | `GET /app/v1/blocks/{uuid}` | `{block, page, path: [{uuid, text}], resolved}` — the block with children; `path` runs from the top-level ancestor down to the parent |
 | `GET /app/v1/search?q=&limit=` | `{hits: [{block, page, journal_day}], resolved}` — `q` (2–200 chars) is plain text, matched case-insensitively against block content; newest journals first, then pages by name; `limit` 1–200, default 50; hits come without children |

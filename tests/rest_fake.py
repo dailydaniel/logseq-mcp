@@ -19,6 +19,8 @@ import uuid as uuidlib
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import edn_format
+
 from mcp_server_logseq.blacklist import canon_page_name
 from mcp_server_logseq.normalize import parse_marker
 
@@ -292,6 +294,11 @@ class FakeLogseq:
             return [[self._pulled(b, path_refs=True)] for b in self.blocks.values()
                     if parse_marker(b.content)[0] in wanted]
         m = re.search(r'\(re-pattern "((?:[^"\\]|\\.)*)"\)', dq)
+        if m and ":find ?name ?day" in dq:  # page names
+            pattern = edn_format.loads(f'"{m.group(1)}"')
+            rx = re.compile(pattern.removeprefix("(?i)"), re.IGNORECASE)
+            return [[p.name, p.journal_day or 0] for p in self.pages.values()
+                    if rx.search(canon_page_name(p.name))]
         if m:  # search
             pattern = m.group(1).encode().decode("unicode_escape")
             flags = re.IGNORECASE if pattern.startswith("(?i)") else 0

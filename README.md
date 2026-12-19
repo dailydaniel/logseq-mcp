@@ -183,7 +183,7 @@ its own per-device tokens (an MCP token is not valid there, nor a device token
 on `/mcp`). Contract and roadmap: [`docs/app-api-v1.md`](docs/app-api-v1.md).
 So far: the listener, device tokens, pairing (`kvali pair`, `POST /app/v1/pair`),
 `GET /app/v1/meta`, the read endpoints
-(`today` with the week plan in its groups, `pages/{name}`, `blocks/{uuid}`,
+(`today` with the week plan in its groups, `pages?q=` for page names, `pages/{name}`, `blocks/{uuid}`,
 `search`, `tasks` with their project or category) and the owner's
 writes (`POST journal`, `POST blocks`, `PATCH blocks/{uuid}`, `PATCH tasks/{uuid}`)
 and flashcards (`cards/decks`, `cards/due`, `POST cards/{uuid}/review`, scheduled
