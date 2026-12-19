@@ -193,6 +193,11 @@ async def block(request: Request) -> JSONResponse:
     return JSONResponse(await _reader(request).block(request.path_params["uuid"]))
 
 
+async def pages(request: Request) -> JSONResponse:
+    params = request.query_params
+    return JSONResponse(await _reader(request).pages(params.get("q", ""), params.get("limit")))
+
+
 async def search(request: Request) -> JSONResponse:
     params = request.query_params
     return JSONResponse(await _reader(request).search(params.get("q", ""), params.get("limit")))
@@ -611,6 +616,7 @@ def build_app(
             Route(f"{PREFIX}/meta", meta, methods=["GET"]),
             Route(f"{PREFIX}/pair", pair, methods=["POST"]),
             Route(f"{PREFIX}/today", today, methods=["GET"]),
+            Route(f"{PREFIX}/pages", pages, methods=["GET"]),
             Route(f"{PREFIX}/pages/{{name:path}}", page, methods=["GET"]),
             Route(f"{PREFIX}/blocks/{{uuid}}", block, methods=["GET"]),
             Route(f"{PREFIX}/blocks/{{uuid}}", patch_block, methods=["PATCH"]),

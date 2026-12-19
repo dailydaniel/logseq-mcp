@@ -197,6 +197,65 @@ def test_bad_search_parameters_are_400(api, params) -> None:
     assert get(api, "/app/v1/search", **params)[0] == 400
 
 
+# -- page names ----------------------------------------------------------------
+
+
+def _names(api, **params) -> list[str]:
+    status, body = get(api, "/app/v1/pages", **params)
+    assert status == 200
+    return [p["name"] for p in body["pages"]]
+
+
+def test_pages_match_names_case_insensitively(api) -> None:
+    status, body = get(api, "/app/v1/pages", q="NOTE")
+    assert status == 200
+    assert body == {"pages": [{"name": "Notes", "journal_day": None}]}
+
+
+def test_pages_rank_exact_then_prefix_then_word_then_the_rest(graph, api) -> None:
+    for name in ("Acme ideas", "Old acme", "Pacme", "acme"):
+        graph.page(name)
+    assert _names(api, q="acme") == ["acme", "Acme ideas", "Old acme", "_work/acme", "Pacme"]
+
+
+def test_pages_put_journals_after_pages_and_carry_their_day(graph, api) -> None:
+    graph.page("Jan notes")
+    status, body = get(api, "/app/v1/pages", q="jan")
+    assert body["pages"] == [
+        {"name": "Jan notes", "journal_day": None},
+        {"name": "Jan 2nd, 2026", "journal_day": "2026-01-02"},
+    ]
+
+
+def test_pages_match_cyrillic_and_text_not_a_regex(graph, api) -> None:
+    graph.page("Проект Альфа")
+    graph.page("c++ (notes)")
+    assert _names(api, q="альф") == ["Проект Альфа"]
+    assert _names(api, q="c++ (") == ["c++ (notes)"]
+
+
+def test_pages_never_name_hidden_pages(graph, api) -> None:
+    graph.page("secret/inner")
+    assert _names(api, q="secret") == []
+    assert _names(api, q="inner") == []
+
+
+def test_pages_respect_limit(api) -> None:
+    assert len(_names(api, q="o")) > 1
+    assert len(_names(api, q="o", limit="1")) == 1
+
+
+@pytest.mark.parametrize("params", [{}, {"q": " "}, {"q": "x" * 201},
+                                    {"q": "a", "limit": "0"}, {"q": "a", "limit": "101"},
+                                    {"q": "a", "limit": "ten"}])
+def test_bad_pages_parameters_are_400(api, params) -> None:
+    assert get(api, "/app/v1/pages", **params)[0] == 400
+
+
+def test_a_page_still_opens_by_name_next_to_the_name_search(api) -> None:
+    assert get(api, "/app/v1/pages/Notes")[0] == 200
+
+
 # -- tasks ---------------------------------------------------------------------
 
 

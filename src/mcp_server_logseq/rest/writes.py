@@ -14,7 +14,11 @@ Every write:
 4. waits for Logseq to settle, reads the block back through the read filter
    and compares it with what was written — `edits.comparable`, which ignores
    the lines Logseq adds itself. A write that did not land is a 502; the app
-   retries it safely.
+   retries it safely;
+5. gives each visible block the new text references as `((uuid))` a persisted
+   `id::`, as Logseq's editor does when a reference is made by hand. Through
+   the plugin API Logseq does not: the block would get a new uuid on a
+   re-index and the reference would break. Best effort — the write stands.
 
 The response is the block as `GET /blocks/{uuid}` returns it.
 """
@@ -24,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import re
 from typing import Any, Optional
 
 from ..blacklist import canon_page_name
@@ -61,6 +66,9 @@ class Unprocessable(Exception):
 
 log = logging.getLogger(__name__)
 
+_BLOCK_REF_RE = re.compile(r"\(\(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)\)")
+_ID_LINE_RE = re.compile(r"^[ \t]*id::[ \t]*\S", re.IGNORECASE | re.MULTILINE)
+
 
 def _not_persisted() -> BackendError:
     return BackendError(502, "backend_error", "Logseq did not keep the write; retry it")
@@ -90,6 +98,25 @@ class Writer:
         bl = await reader.blacklist()
         if any(bl.is_page_excluded(name) for name in referenced_pages(content)):
             raise NotFound()
+
+    async def _persist_ref_ids(self, content: str, own: str) -> None:
+        """`id::` for each block `content` references that the app may see and that
+        has none yet (a page's properties block excepted, as in Logseq)."""
+        wanted = dict.fromkeys(u.lower() for u in _BLOCK_REF_RE.findall(content or ""))
+        wanted.pop(own.lower(), None)
+        if not wanted:
+            return
+        reader = self._reader()
+        for uuid in wanted:
+            try:
+                raw, _ = await reader.writable_block(uuid)
+                if raw.get("preBlock?") or raw.get("pre-block?") or _ID_LINE_RE.search(raw.get("content") or ""):
+                    continue
+                await self.backend.call("logseq.Editor.upsertBlockProperty", [raw["uuid"], "id", raw["uuid"]])
+            except (NotFound, BadRequest):
+                continue  # hidden or missing: left alone
+            except BackendError as exc:
+                log.warning("App API: could not persist the id of referenced block %s: %s", uuid, exc.message)
 
     async def _read_back(self, uuid: str, written: str) -> dict:
         if self.settle:
@@ -138,6 +165,7 @@ class Writer:
             await self._refuse_hidden_refs(reader, content)
             replay = await self._replay(reader, client_id, content)
             if replay is not None:
+                await self._persist_ref_ids(content, client_id)  # the first try may have stopped short
                 return 200, replay
             bl = await reader.blacklist()
             if under:
@@ -161,7 +189,9 @@ class Writer:
             if bl.is_page_excluded(name):
                 raise NotFound()
             await self._append(target, content, client_id)
-            return 201, await self._read_back(client_id, content)
+            out = await self._read_back(client_id, content)
+            await self._persist_ref_ids(content, client_id)
+            return 201, out
 
     # -- POST /blocks -------------------------------------------------------
 
@@ -173,6 +203,7 @@ class Writer:
             await self._refuse_hidden_refs(reader, content)
             replay = await self._replay(reader, client_id, content)
             if replay is not None:
+                await self._persist_ref_ids(content, client_id)
                 return 200, replay
             if parent is not None:
                 await reader.writable_block(parent)
@@ -181,7 +212,9 @@ class Writer:
                 entity = await reader.page_entity(page or "")
                 target = _page_entity_name(entity) or (page or "").strip()
             await self._append(target, content, client_id)
-            return 201, await self._read_back(client_id, content)
+            out = await self._read_back(client_id, content)
+            await self._persist_ref_ids(content, client_id)
+            return 201, out
 
     # -- PATCH /blocks/{uuid} -----------------------------------------------
 
@@ -192,12 +225,15 @@ class Writer:
             await self._refuse_hidden_refs(reader, content)
             current = raw.get("content") or ""
             if comparable(current) == comparable(content):
+                await self._persist_ref_ids(content, uuid)
                 return 200, await reader.block(uuid)
             if comparable(current) != comparable(base):
                 current_block = (await reader.block(uuid))["block"]
                 raise Conflict(current_block, "the block changed since the app read it")
             await self.backend.call("logseq.Editor.updateBlock", [uuid, remove_logbook(content)])
-            return 200, await self._read_back(uuid, content)
+            out = await self._read_back(uuid, content)
+            await self._persist_ref_ids(content, uuid)
+            return 200, out
 
     # -- PATCH /tasks/{uuid} ------------------------------------------------
 

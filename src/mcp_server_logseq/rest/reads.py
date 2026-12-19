@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import unicodedata
 from typing import Optional
 
 from ..blacklist import Blacklist, canon_page_name, taint_query
@@ -51,6 +52,8 @@ QUERY_MAX = 200
 _PATH_MAX = 100  # ancestors walked for a block's path, a guard against cycles
 
 SEARCH_MIN = 2
+PAGES_LIMIT = 20
+PAGES_LIMIT_MAX = 100
 _PAGE = "{:block/page [:block/name :block/journal-day :block/original-name]}"
 # Only what the App API reads: a `*` pull would ship every attribute of every hit.
 _PULL = f"[:block/uuid :block/content {_PAGE}]"
@@ -72,6 +75,23 @@ def _page_entity_name(entity: dict) -> Optional[str]:
 
 def _page_entity_day(entity: dict) -> Optional[str]:
     return iso_day(entity.get("journalDay") if "journalDay" in entity else entity.get("journal-day"))
+
+
+def page_rank(page: dict, query: str) -> tuple:
+    """Sort key for a page-name match: the name itself, then one that starts with
+    the query, then one with a word (or namespace part) that does, then the rest;
+    within each, pages before journals, shorter names first."""
+    name = canon_page_name(page["name"])
+    q = canon_page_name(query)
+    if name == q:
+        kind = 0
+    elif name.startswith(q):
+        kind = 1
+    elif any(word.startswith(q) for word in re.split(r"[\s/._-]+", name)):
+        kind = 2
+    else:
+        kind = 3
+    return (kind, page["journal_day"] is not None, len(name), name)
 
 
 def _parse_day(value: str) -> datetime.date:
@@ -391,16 +411,45 @@ class Reader:
         return {"hits": hits, "resolved": await self.resolved([h["block"] for h in hits])}
 
     @staticmethod
-    def _limit(value: Optional[str]) -> int:
+    def _limit(value: Optional[str], default: int = SEARCH_LIMIT, most: int = SEARCH_LIMIT_MAX) -> int:
         if value in (None, ""):
-            return SEARCH_LIMIT
+            return default
         try:
             n = int(value)
         except ValueError:
             raise BadRequest("limit must be a number") from None
-        if not 1 <= n <= SEARCH_LIMIT_MAX:
-            raise BadRequest(f"limit must be 1–{SEARCH_LIMIT_MAX}")
+        if not 1 <= n <= most:
+            raise BadRequest(f"limit must be 1–{most}")
         return n
+
+    # -- page names -----------------------------------------------------------
+
+    async def pages(self, query: str, limit: Optional[str]) -> dict:
+        """Pages whose name contains `query`, for completing a `[[link]]`."""
+        text = unicodedata.normalize("NFC", query or "").strip()
+        if not text:
+            raise BadRequest("q is required")
+        if len(text) > QUERY_MAX:
+            raise BadRequest(f"q is longer than {QUERY_MAX} characters")
+        n = self._limit(limit, PAGES_LIMIT, PAGES_LIMIT_MAX)
+        pattern = _edn_dumps("(?i)" + re.escape(text))
+        dq = (
+            f"[:find ?name ?day :where [?p :block/name ?n] [(re-pattern {pattern}) ?re] "
+            "[(re-find ?re ?n)] [?p :block/original-name ?name] "
+            "[(get-else $ ?p :block/journal-day 0) ?day]]"
+        )
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [dq]))
+        bl = await self.blacklist()
+        found = {}
+        for row in rows:
+            if not (isinstance(row, list) and row and isinstance(row[0], str) and row[0].strip()):
+                continue
+            name = row[0]
+            if bl.is_page_excluded(name):
+                continue
+            found[canon_page_name(name)] = {"name": name, "journal_day": iso_day(row[1] if len(row) > 1 else None)}
+        ranked = sorted(found.values(), key=lambda page: page_rank(page, text))
+        return {"pages": ranked[:n]}
 
     # -- tasks ----------------------------------------------------------------
 
