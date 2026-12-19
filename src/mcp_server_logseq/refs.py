@@ -95,9 +95,9 @@ async def _loaded_blacklist(call: Call, config: AppConfig) -> Blacklist:
     bl = Blacklist(config.blacklist.pages)
     for page in bl.pages:
         rows = await call("logseq.DB.datascriptQuery", [taint_query(page)])
-        if not isinstance(rows, list):
-            raise RuntimeError("the blacklist could not be loaded")
-        bl.load_taint(rows)
+        if isinstance(rows, dict):  # an error answer: fail closed, write nothing
+            raise RuntimeError(f"the blacklist could not be loaded: {rows.get('error')}")
+        bl.load_taint(rows or [])  # null: nothing references the page
     return bl
 
 

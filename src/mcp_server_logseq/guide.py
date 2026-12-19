@@ -128,6 +128,10 @@ TODOs as the last children of `parent`, in order, as `TODO [#P] [[page]] title`.
   Passing an already-prefixed subpath is fine (no double prefix). You cannot edit
   pages outside `{prefix}/` — an unprefixed subpath is rewritten into it. Content
   starting with a task marker is rejected — use `create_task` for tasks.
+- A `((uuid))` you write (here, in `edit_block`, `create_task`, journal tasks or a
+  worklog note) gives the referenced block a persisted `id::` line, wherever it is,
+  unless the blacklist hides it — as Logseq does for a reference made by hand, so
+  the reference survives a re-index. That is the only change outside `{prefix}/`.
 - `mode`: `append` adds a block; `replace` swaps the page content but **keeps page
   properties** (to remove a property use `set_page_properties` with a null value).
   write_note appends a block to a page; to change ONE existing block in place use
@@ -160,6 +164,8 @@ TODOs as the last children of `parent`, in order, as `TODO [#P] [[page]] title`.
   (`TODO`/`DONE`) and any `key:: value` property lines. Passing the marker-stripped
   `text` will fail the match. A block without `raw_content` has none because it
   equals `text` — then `text` IS the exact content (see "Block fields").
+- `id::` lines are ignored in the match: Logseq (or this server) adds one to a block
+  once something references it, possibly after you read it.
 - Like other content writes it is confined to `{prefix}/`: a uuid on a page outside
   the agent namespace is refused. To change a task's status marker use
   `set_task_status`, not `edit_block`.

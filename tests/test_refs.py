@@ -85,10 +85,10 @@ def test_without_id_lines() -> None:
 class _GraphClient(_Client):
     """Blocks with pages, and the blacklist's taint query."""
 
-    def __init__(self, blocks, pages, taint=None) -> None:
+    def __init__(self, blocks, pages, taint=()) -> None:
         super().__init__(blocks=blocks)
         self.pages = pages
-        self.taint = taint or []
+        self.taint = [] if taint == () else taint
 
     async def call(self, method, args=None):
         if method == "logseq.Editor.getPage":
@@ -144,3 +144,48 @@ def test_block_texts_walks_write_note_trees() -> None:
     trees = ["a", {"content": "b", "children": ["c", {"content": "d", "children": []}]}, 3, {"x": 1}]
     assert _block_texts(trees) == ["a", "b", "c", "d"]
     assert _block_texts(None) == []
+
+
+def test_a_null_taint_answer_is_no_taint() -> None:
+    client = _GraphClient(blocks={A: {"uuid": A, "content": "x", "page": {"id": 2}}},
+                          pages={2: {"originalName": "Projects"}}, taint=None)
+    asyncio.run(ensure_ids(client.call, [A], _blacklisted("secret")))
+    assert client.upserts() == [[A, "id", A]]
+
+
+def test_an_error_taint_answer_writes_nothing() -> None:
+    client = _GraphClient(blocks={A: {"uuid": A, "content": "x", "page": {"id": 2}}},
+                          pages={2: {"originalName": "Projects"}}, taint={"error": "boom"})
+    asyncio.run(ensure_ids(client.call, [A], _blacklisted("secret")))
+    assert client.upserts() == []
+
+
+def test_edit_blocks_answers_even_with_an_odd_item_and_persists_refs_once(monkeypatch) -> None:
+    """An item with an unhashable uuid must not fail the call after the edits landed;
+    refs in all applied edits are persisted in one pass, never the edited blocks."""
+    from mcp_server_logseq import server
+
+    async def fake_edit_blocks(cfg, client, edits):
+        return {"applied": [{"uuid": A, "page": "byAgent/x"}],
+                "rejected": [{"uuid": ["bad"], "reason": "each edit needs a uuid"}]}
+
+    async def no_audit(*a, **k):
+        return None
+
+    seen: list = []
+
+    async def record(call, uuids, config=None):
+        seen.append(list(uuids))
+
+    monkeypatch.setattr(server.w, "edit_blocks", fake_edit_blocks)
+    monkeypatch.setattr(server.audit, "log_write", no_audit)
+    monkeypatch.setattr(server.refs, "ensure_ids", record)
+    monkeypatch.setattr(server, "app_config", load_config(None))
+    monkeypatch.setattr(server, "get_client", lambda: _Client())
+    res = asyncio.run(server.edit_blocks([
+        {"uuid": A, "old_content": "x", "new_content": f"see (({B})) and (({A}))"},
+        {"uuid": ["bad"], "old_content": "x", "new_content": "y"},
+        "not a dict",
+    ]))
+    assert res["applied"] == [{"uuid": A, "page": "byAgent/x"}]
+    assert seen == [[B]]

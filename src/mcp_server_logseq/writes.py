@@ -361,7 +361,8 @@ async def assert_block_in_agent_ns(
     does NOT apply to uuid-addressed writes (a uuid can point anywhere in the
     graph). Any uuid-addressed *content* write must call this gate so it cannot
     rewrite blocks outside `byAgent`. (The marker-only `set_task_status` channel is
-    deliberately exempt — it can only touch a leading task marker.)
+    deliberately exempt — it can only touch a leading task marker; its audit line
+    may add a persisted `id::`, see refs.py.)
     """
     name = await _block_page_name(client, block)
     if not name:
@@ -388,8 +389,8 @@ async def edit_block(
     """Replace a block's whole content, confined to the agent namespace.
 
     Read-before-write is enforced by an exact match: `old_content` must equal the
-    block's current full content, or the edit is rejected (the block changed, or
-    the caller never read it). This is the block analogue of a file edit's
+    block's current full content (`id::` lines aside, see refs.without_id_lines),
+    or the edit is rejected (the block changed, or the caller never read it). This is the block analogue of a file edit's
     old/new string match, and it also guards against clobbering a concurrent edit.
     """
     if old_content is None or new_content is None:

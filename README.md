@@ -350,8 +350,9 @@ indented, fully-keyed form.
   `TODO [#P] [[page]] title`). The parent must be on a journal page and under a tag
   from `[tasks].journal_tags` (`#_study`, `#_work/…`, never `…/archive/…`) — a
   category header or a `((ref))` to a bigger task in the weekly plan. Append-only
-  (only `parent` may get an `id::`, see below), one transaction, read back; a task already open under the same tag (same text,
-  ignoring case, links and priority) is skipped and reported with its uuid.
+  (only `parent` may get an `id::`, see below), one transaction, read back; a task
+  already open under the same tag (same text, ignoring case, links and priority)
+  is skipped and reported with its uuid.
 
 ### Block references keep working after a re-index
 In a file graph a block keeps its uuid across a re-index only through an `id::`
@@ -361,10 +362,11 @@ tool's content (`write_note`, `edit_block(s)`, `create_task` with `blocks_on`,
 journal tasks, worklog notes), in an audit line (`edited block ((…))`, `moved
 task ((…))`, `added N tasks under ((…))`), as a worklog task anchor, or from the
 app — gives the block it references an `id::` when it has none, with
-`upsertBlockProperty`. Like the two task channels above, this can write outside
-the agent namespace: the line lands in your own page when an agent moved a task in
-your journal. A page's properties block is left alone, and so is a block hidden
-by the blacklist. Best effort, after the write: a failure is logged and never
+`upsertBlockProperty`. This writes outside the agent namespace: any block an
+agent mentions as `((its uuid))`, or whose status it moves, can get the line in
+your own page — the same line Logseq writes when you reference that block by hand.
+A page's properties block is left alone, and so is a block hidden by the
+blacklist. Best effort, after the write: a failure is logged and never
 fails it.
 
 Because that line can appear after an agent read a block, `edit_block` and

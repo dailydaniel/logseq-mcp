@@ -139,13 +139,16 @@ def _block_texts(blocks: Any) -> list[str]:
     return out
 
 
-async def _persist_refs(*texts: Optional[str], own: Optional[str] = None) -> None:
+async def _persist_refs(*texts: Any, own: Any = None) -> None:
     """Blocks referenced as ((uuid)) in what a tool wrote get a persisted `id::`
-    (refs.py), so the references survive a re-index. Best effort, after the write."""
-    uuids = refs.block_ref_uuids(" ".join(t for t in texts if isinstance(t, str)))
-    if own:
-        uuids = [u for u in uuids if u != own.lower()]
-    await refs.ensure_ids(get_client().call, uuids, _cfg())
+    (refs.py), so the references survive a re-index. Best effort, after the write.
+    `own`: the written block's uuid (or a set of them), never its own ref target."""
+    skip = {own} if isinstance(own, str) else set(own or ())
+    skip = {u.lower() for u in skip if isinstance(u, str)}
+    uuids = [u for u in refs.block_ref_uuids(" ".join(t for t in texts if isinstance(t, str)))
+             if u not in skip]
+    if uuids:
+        await refs.ensure_ids(get_client().call, uuids, _cfg())
 
 
 async def _loaded_blacklist() -> Blacklist:
@@ -581,7 +584,7 @@ async def set_page_properties(
 @locked
 async def edit_block(
     uuid: Annotated[str, Field(description="Block UUID — read it first (read_block/read_page)")],
-    old_content: Annotated[str, Field(description="The block's EXACT current full content; the edit is rejected unless it matches")],
+    old_content: Annotated[str, Field(description="The block's EXACT current full content (its raw_content); the edit is rejected unless it matches. `id::` lines are ignored in the match")],
     new_content: Annotated[str, Field(description="Replacement full content for the block")],
 ) -> dict:
     """Replace a block's content, confined to the agent namespace.
@@ -614,9 +617,9 @@ async def edit_blocks(
         links = ", ".join(f"[[{p}]]" for p in pages)
         await audit.log_write(_cfg(), get_client(), f"edited {len(res['applied'])} blocks on", links)
         applied = {a["uuid"] for a in res["applied"]}
-        for e in edits:
-            if isinstance(e, dict) and e.get("uuid") in applied:
-                await _persist_refs(e.get("new_content"), own=e["uuid"])
+        texts = [e.get("new_content") for e in edits
+                 if isinstance(e, dict) and isinstance(e.get("uuid"), str) and e["uuid"] in applied]
+        await _persist_refs(*texts, own=applied)
     return res
 
 
