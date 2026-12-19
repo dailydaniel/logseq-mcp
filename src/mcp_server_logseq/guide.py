@@ -119,8 +119,9 @@ TODOs as the last children of `parent`, in order, as `TODO [#P] [[page]] title`.
   The server only catches exact repeats — search for similar tasks yourself before
   proposing a list.
 - `added` returns each new task's uuid: keep them for `set_task_status`.
-- Append-only: it never edits, moves or removes anything. Tasks for an agent to
-  execute go in the agent namespace via `create_task` instead.
+- Append-only: it never edits, moves or removes anything (only `parent` may get a
+  persisted `id::` line, as Logseq adds once a block is referenced). Tasks for an
+  agent to execute go in the agent namespace via `create_task` instead.
 
 ## Writing notes
 - `write_note(subpath="plan")` always lands under `{prefix}/` (-> `{prefix}/plan`).
@@ -198,7 +199,8 @@ under a `((uuid))` reference to that task — the same shape a human keeps by ha
 - It is one of the two channels that write OUTSIDE `{prefix}/` (the other is
   `add_journal_tasks`), so it is deliberately narrow: append-only, today's journal
   only, and everything it creates lives under the single worklog root block. It can
-  never edit or delete anything.
+  never edit or delete anything; a block it references (the task) may get a
+  persisted `id::` line, as Logseq adds once a block is referenced.
 """
 
 

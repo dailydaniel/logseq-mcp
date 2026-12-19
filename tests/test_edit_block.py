@@ -97,3 +97,22 @@ def test_allow_any_bypasses_namespace_gate() -> None:
     res = _run(_cfg(allow_any=True), client, old="hello", new="bye")
     assert client.updated == ("u1", "bye")
     assert res["page"] == "work/secret/notes"
+
+
+def test_an_id_line_added_after_reading_still_matches() -> None:
+    """Logseq (or the server) adds `id::` once the block is referenced: content read
+    before that, or written by the previous edit, still matches."""
+    page = {"original-name": "byAgent/claude-code/plans/x"}
+    client = FakeClient(content="hello\nid:: 6a9eb940-758e-4966-a31d-f91e79c35f42", page=page)
+    _run(_cfg(), client, old="hello", new="hello world")
+    assert client.updated == ("u1", "hello world")
+    client = FakeClient(content="hello", page=page)
+    _run(_cfg(), client, old="hello\nid:: 6a9eb940-758e-4966-a31d-f91e79c35f42", new="hi")
+    assert client.updated == ("u1", "hi")
+
+
+def test_other_differences_still_reject() -> None:
+    page = {"original-name": "byAgent/claude-code/plans/x"}
+    client = FakeClient(content="hello\nid:: 6a9eb940-758e-4966-a31d-f91e79c35f42", page=page)
+    with pytest.raises(WriteError, match="does not match"):
+        _run(_cfg(), client, old="hullo", new="x")

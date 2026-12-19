@@ -6,7 +6,10 @@ import asyncio
 
 import pytest
 
-from mcp_server_logseq.refs import block_ref_uuids, ensure_id, ensure_ids, needs_id
+from mcp_server_logseq.config import load_config
+from mcp_server_logseq.refs import (
+    block_ref_uuids, ensure_id, ensure_ids, needs_id, without_id_lines,
+)
 
 A = "6a9eb940-758e-4966-a31d-f91e79c35f42"
 B = "00000000-0000-4000-8000-000000000002"
@@ -70,3 +73,74 @@ def test_ensure_ids_looks_blocks_up_and_never_raises() -> None:
     failing = _Client(blocks={A: {"uuid": A, "content": "x"}}, fail="logseq.Editor.upsertBlockProperty")
     asyncio.run(ensure_ids(failing.call, [A]))  # logged, not raised
     asyncio.run(ensure_ids(_Client(fail="logseq.Editor.getBlock").call, [A]))
+
+
+def test_without_id_lines() -> None:
+    assert without_id_lines(f"TODO x\nid:: {A}\nfoo:: bar") == "TODO x\nfoo:: bar"
+    assert without_id_lines(f"TODO x\n  ID:: {A}") == "TODO x"
+    assert without_id_lines("see id:: inline stays") == "see id:: inline stays"
+    assert without_id_lines("") == ""
+
+
+class _GraphClient(_Client):
+    """Blocks with pages, and the blacklist's taint query."""
+
+    def __init__(self, blocks, pages, taint=None) -> None:
+        super().__init__(blocks=blocks)
+        self.pages = pages
+        self.taint = taint or []
+
+    async def call(self, method, args=None):
+        if method == "logseq.Editor.getPage":
+            self.calls.append((method, args))
+            return self.pages.get(args[0])
+        if method == "logseq.DB.datascriptQuery":
+            self.calls.append((method, args))
+            return self.taint
+        return await super().call(method, args)
+
+
+def _blacklisted(*pages):
+    cfg = load_config(None)
+    cfg.blacklist.pages = list(pages)
+    return cfg
+
+
+def test_ensure_ids_leaves_hidden_blocks_alone() -> None:
+    client = _GraphClient(
+        blocks={A: {"uuid": A, "content": "TODO secret", "page": {"id": 1}},
+                B: {"uuid": B, "content": "TODO open", "page": {"id": 2}}},
+        pages={1: {"originalName": "secret/plans"}, 2: {"originalName": "Projects"}},
+    )
+    asyncio.run(ensure_ids(client.call, [A, B], _blacklisted("secret")))
+    assert client.upserts() == [[B, "id", B]]
+
+
+def test_ensure_ids_leaves_a_tainted_block_alone() -> None:
+    client = _GraphClient(
+        blocks={A: {"uuid": A, "content": "about [[secret]]", "page": {"id": 2}}},
+        pages={2: {"originalName": "Projects"}},
+        taint=[["secret", A, "about [[secret]]"]],
+    )
+    asyncio.run(ensure_ids(client.call, [A], _blacklisted("secret")))
+    assert client.upserts() == []
+
+
+def test_ensure_ids_does_not_write_when_the_page_is_unknown() -> None:
+    client = _GraphClient(blocks={A: {"uuid": A, "content": "x", "page": {"id": 9}}}, pages={})
+    asyncio.run(ensure_ids(client.call, [A], _blacklisted("secret")))
+    assert client.upserts() == []
+
+
+def test_ensure_ids_skips_the_blacklist_when_none_is_needed() -> None:
+    client = _GraphClient(blocks={A: {"uuid": A, "content": f"x\nid:: {A}", "page": {"id": 2}}},
+                          pages={2: {"originalName": "Projects"}})
+    asyncio.run(ensure_ids(client.call, [A], _blacklisted("secret")))
+    assert not any(m == "logseq.DB.datascriptQuery" for m, _ in client.calls)
+
+
+def test_block_texts_walks_write_note_trees() -> None:
+    from mcp_server_logseq.server import _block_texts
+    trees = ["a", {"content": "b", "children": ["c", {"content": "d", "children": []}]}, 3, {"x": 1}]
+    assert _block_texts(trees) == ["a", "b", "c", "d"]
+    assert _block_texts(None) == []

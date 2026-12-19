@@ -10,7 +10,7 @@ must not fail the underlying operation.
 
 A line that references a block (`edited block ((uuid))`) also gives that block a
 persisted `id::` (see refs.py): without it the reference would break on the next
-re-index. The tool that wrote has already checked the block.
+re-index. Blocks hidden by the blacklist are left alone.
 """
 
 from __future__ import annotations
@@ -44,6 +44,6 @@ async def log_write(
         agent = config.write.agent_write_prefix
         line = f"{now:%H:%M} [[{agent}]] {action} {ref}"
         await client.call("logseq.Editor.appendBlockInPage", [page, line])
-        await ensure_ids(client.call, block_ref_uuids(ref))
+        await ensure_ids(client.call, block_ref_uuids(ref), config)
     except Exception:  # pragma: no cover - best-effort, never raises
         pass

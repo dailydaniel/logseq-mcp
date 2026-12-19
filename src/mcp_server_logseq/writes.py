@@ -15,6 +15,7 @@ from .blacklist import canon_page_name
 from .client import LogseqClient
 from .config import AppConfig
 from .normalize import normalize_block, parse_marker, rewrite_marker, MARKERS
+from .refs import without_id_lines
 
 
 class WriteError(Exception):
@@ -403,7 +404,9 @@ async def edit_block(
     page_name = await assert_block_in_agent_ns(config, client, raw)
 
     current = raw.get("content") or ""
-    if current != old_content:
+    # An `id::` line Logseq (or this server) adds once the block is referenced is
+    # not part of what the caller read and wrote: it is left out of the match.
+    if without_id_lines(current) != without_id_lines(old_content):
         raise WriteError(
             "old_content does not match the block's current content — read the "
             "block first (read_block/read_page); it may have changed. Supply the "
@@ -456,7 +459,7 @@ async def edit_blocks(
     kept: list[dict] = []
     for a in applied:
         raw = await client.call("logseq.Editor.getBlock", [a["uuid"], {"includeChildren": False}])
-        if isinstance(raw, dict) and (raw.get("content") or "") == a["_new"]:
+        if isinstance(raw, dict) and without_id_lines(raw.get("content") or "") == without_id_lines(a["_new"]):
             kept.append({"uuid": a["uuid"], "page": a["page"]})
         else:
             rejected.append({"uuid": a["uuid"], "reason": "the edit did not persist "

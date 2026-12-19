@@ -7,14 +7,23 @@ break on the next re-index unless the server writes the `id::` itself — throug
 `upsertBlockProperty`, the call plugins use for the same purpose.
 
 Always best effort: the reference is already written and works until a
-re-index, so a failure here is logged, never raised.
+re-index, so a failure here is logged, never raised. A block hidden by the
+blacklist is never written to, and neither is one whose check fails.
+
+The `id::` line changes the block's text after the tool that referenced it has
+answered, so exact-match edits (`edit_block`) compare without `id::` lines
+(`without_id_lines`) — Logseq adds the same line when a human references a block.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, Optional
+
+from .blacklist import Blacklist, taint_query
+from .config import AppConfig
+from .normalize import normalize_block
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +33,11 @@ BLOCK_REF_RE = re.compile(
     r"\(\(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)\)"
 )
 _ID_LINE_RE = re.compile(r"^[ \t]*id::[ \t]*\S", re.IGNORECASE | re.MULTILINE)
+
+
+def without_id_lines(text: str) -> str:
+    """`text` without its `id:: …` lines, for comparing a block's content."""
+    return "\n".join(line for line in (text or "").split("\n") if not _ID_LINE_RE.match(line))
 
 
 def block_ref_uuids(text: str) -> list[str]:
@@ -55,14 +69,43 @@ async def ensure_id(call: Call, raw: Any) -> bool:
     return True
 
 
-async def ensure_ids(call: Call, uuids: Iterable[str]) -> None:
+async def ensure_ids(call: Call, uuids: Iterable[str], config: Optional[AppConfig] = None) -> None:
     """`ensure_id` for each block by uuid, looked up first; failures are logged.
 
-    For the MCP write paths, whose blocks the calling tool has already checked
-    (the edited block, the task whose status moved, a worklog task anchor)."""
+    For the MCP write paths. With `config`, a block hidden by its blacklist (its
+    page, or a tainted block) is left alone; the blacklist is loaded only when a
+    block needs an id."""
+    bl: Optional[Blacklist] = None
     for uuid in uuids:
         try:
             raw = await call("logseq.Editor.getBlock", [uuid, {"includeChildren": False}])
+            if not needs_id(raw):
+                continue
+            if config is not None and config.blacklist.pages:
+                if bl is None:
+                    bl = await _loaded_blacklist(call, config)
+                if await _hidden(call, bl, raw):
+                    continue
             await ensure_id(call, raw)
         except Exception as exc:  # best effort: the reference itself is written
             log.warning("could not persist the id of referenced block %s: %s", uuid, exc)
+
+
+async def _loaded_blacklist(call: Call, config: AppConfig) -> Blacklist:
+    bl = Blacklist(config.blacklist.pages)
+    for page in bl.pages:
+        rows = await call("logseq.DB.datascriptQuery", [taint_query(page)])
+        if not isinstance(rows, list):
+            raise RuntimeError("the blacklist could not be loaded")
+        bl.load_taint(rows)
+    return bl
+
+
+async def _hidden(call: Call, bl: Blacklist, raw: dict) -> bool:
+    page = raw.get("page")
+    page_id = page.get("id") if isinstance(page, dict) else page
+    entity = await call("logseq.Editor.getPage", [page_id]) if page_id is not None else None
+    name = (entity.get("originalName") or entity.get("name")) if isinstance(entity, dict) else None
+    if not name:
+        return True  # cannot check it: leave it alone
+    return bl.is_page_excluded(name) or bl.is_block_excluded(normalize_block(raw))

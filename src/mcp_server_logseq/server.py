@@ -22,6 +22,7 @@ from . import audit
 from . import filesearch as fs
 from . import journal_tasks as jt
 from . import queries as q
+from . import refs
 from . import resolve as rsv
 from . import worklog as wl
 from . import writes as w
@@ -123,6 +124,28 @@ def _cfg() -> AppConfig:
 def _blacklist() -> Blacklist:
     """The configured blacklist, page names only (enough for page exclusion)."""
     return Blacklist(_cfg().blacklist.pages)
+
+
+def _block_texts(blocks: Any) -> list[str]:
+    """Every block text in `write_note`'s block trees (strings or {content, children})."""
+    out: list[str] = []
+    for b in blocks or []:
+        if isinstance(b, str):
+            out.append(b)
+        elif isinstance(b, dict):
+            if isinstance(b.get("content"), str):
+                out.append(b["content"])
+            out.extend(_block_texts(b.get("children")))
+    return out
+
+
+async def _persist_refs(*texts: Optional[str], own: Optional[str] = None) -> None:
+    """Blocks referenced as ((uuid)) in what a tool wrote get a persisted `id::`
+    (refs.py), so the references survive a re-index. Best effort, after the write."""
+    uuids = refs.block_ref_uuids(" ".join(t for t in texts if isinstance(t, str)))
+    if own:
+        uuids = [u for u in uuids if u != own.lower()]
+    await refs.ensure_ids(get_client().call, uuids, _cfg())
 
 
 async def _loaded_blacklist() -> Blacklist:
@@ -512,6 +535,7 @@ async def write_note(
     call — e.g. a flashcard: the question with the answer as its children."""
     res = await w.write_note(_cfg(), get_client(), subpath, content, mode, properties, blocks)
     await audit.log_write(_cfg(), get_client(), "wrote", f"[[{res['page']}]]")
+    await _persist_refs(content, *_block_texts(blocks))
     return res
 
 
@@ -537,6 +561,7 @@ async def create_task(
         plan_page, blocks_on, on_page,
     )
     await audit.log_write(_cfg(), get_client(), "created task", f"(({res['uuid']})) on [[{res['page']}]]")
+    await _persist_refs(title, f"(({blocks_on.strip('()')}))" if blocks_on else None, own=res.get("uuid"))
     return res
 
 
@@ -564,9 +589,12 @@ async def edit_block(
     Read the block first: you must pass its exact current content as `old_content`.
     The edit is rejected if it doesn't match (you didn't read it, or it changed) —
     this enforces read-before-write and guards a concurrent edit. The block must
-    live under the agent namespace. To change a task's status use set_task_status."""
+    live under the agent namespace. To change a task's status use set_task_status.
+    An `id::` line (Logseq adds one once a block is referenced) is ignored in the
+    match, so content read before it appeared still matches."""
     res = await w.edit_block(_cfg(), get_client(), uuid, old_content, new_content)
     await audit.log_write(_cfg(), get_client(), "edited block", f"(({uuid})) on [[{res['page']}]]")
+    await _persist_refs(new_content, own=uuid)
     return res
 
 
@@ -583,8 +611,12 @@ async def edit_blocks(
     res = await w.edit_blocks(_cfg(), get_client(), edits)
     if res["applied"]:
         pages = sorted({a["page"] for a in res["applied"]})
-        refs = ", ".join(f"[[{p}]]" for p in pages)
-        await audit.log_write(_cfg(), get_client(), f"edited {len(res['applied'])} blocks on", refs)
+        links = ", ".join(f"[[{p}]]" for p in pages)
+        await audit.log_write(_cfg(), get_client(), f"edited {len(res['applied'])} blocks on", links)
+        applied = {a["uuid"] for a in res["applied"]}
+        for e in edits:
+            if isinstance(e, dict) and e.get("uuid") in applied:
+                await _persist_refs(e.get("new_content"), own=e["uuid"])
     return res
 
 
@@ -613,7 +645,8 @@ async def add_journal_tasks(
     of `parent`, which must be on a journal page and under a configured tag
     (`[tasks].journal_tags`, e.g. #_study, #_work/…; never …/archive/…).
 
-    Append-only: nothing existing is edited. A task already open under the same tag
+    Append-only: nothing existing is edited (only `parent` may get a persisted `id::`
+    line, as Logseq adds when a block is referenced). A task already open under the same tag
     (same text, ignoring case, links and priority) is not added again; it comes back
     in `duplicates` with its uuid. `added` lists the new tasks' uuids — use those
     for set_task_status. For tasks in the agent namespace use create_task."""
@@ -624,6 +657,8 @@ async def add_journal_tasks(
             _cfg(), get_client(), f"added {n} task{'s' if n > 1 else ''} under",
             f"(({res['parent']})) on [[{res['page']}]]",
         )
+        await _persist_refs(*(t if isinstance(t, str) else (t.get("title") if isinstance(t, dict) else None)
+                              for t in tasks))
     return res
 
 
@@ -669,9 +704,12 @@ async def add_journal_note(
     `text`, and sign with your OWN name: the server cannot verify who is calling.
 
     This channel is append-only and confined to today's journal: it cannot edit
-    or delete anything, `work` must come from `list_work_projects`, `agent` from
+    or delete anything (a block it references may get a persisted `id::` line, as
+    Logseq adds), `work` must come from `list_work_projects`, `agent` from
     `list_agents`, and `task` must be an existing task block."""
-    return await wl.add_journal_note(_cfg(), get_client(), text, work, agent, task)
+    res = await wl.add_journal_note(_cfg(), get_client(), text, work, agent, task)
+    await _persist_refs(text)
+    return res
 
 
 @tool()
