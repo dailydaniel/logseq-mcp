@@ -299,6 +299,15 @@ a body over 256 KB or a text over 64 K characters is a 400. An `id::` line in
 a text must name the block itself, and a text may not `((ref))` its own block
 (Logseq deletes such a ref on save).
 
+Block references (0.19): after a `POST /journal`, `POST /blocks` or `PATCH
+/blocks` (and on its retry), every block the new text references as
+`((uuid))` that the app may see and that has no `id::` yet gets one, as
+Logseq's own editor does when a reference is made by hand — through the plugin
+API Logseq does not, and the block would get a new uuid on a re-index, breaking
+the reference. Hidden and missing blocks and a page's properties block are left
+alone. This is best effort: a failure is logged and the write still answers as
+written; a retry of the write tries again.
+
 Blacklist on writes: the target block, its page and every ancestor; the
 insertion point (`parent`, `under`, `page`); and the new text itself — a text
 that would reference a hidden page (a link, a tag, a property name or value)
