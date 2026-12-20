@@ -51,3 +51,21 @@ def test_resolve_input_token() -> None:
 def test_encode_inputs_edn() -> None:
     # strings get quoted (so Logseq's edn-read yields a string, not a symbol)
     assert _encode_inputs(["DONE", 5]) == ['"DONE"', "5"]
+
+
+# --- custom_query with no name lists the catalogue (0.23: list_custom_queries is gone) ---
+
+def test_custom_query_without_a_name_lists_the_queries(tmp_path) -> None:
+    import asyncio
+
+    from mcp_server_logseq import server
+    from mcp_server_logseq.config import load_config
+
+    cfg_file = tmp_path / "c.toml"
+    cfg_file.write_text(
+        '[queries.open_tasks]\ndescription = "open tasks"\n'
+        'query = "[:find (pull ?b [*]) :where [?b :block/marker \\"TODO\\"]]"\n'
+    )
+    server.app_config = load_config(cfg_file)
+    res = asyncio.run(server.custom_query())
+    assert {"name": "open_tasks", "description": "open tasks"} in res["queries"]

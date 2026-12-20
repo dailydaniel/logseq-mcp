@@ -3,15 +3,21 @@
 Co-located with the server so it stays correct as tool semantics evolve — agents
 should fetch it instead of re-deriving Logseq/Datalog behaviour (which is easy to
 get plausibly wrong). All facts below are verified against the live graph.
+
+The guide is split by topic so one call costs what the caller needs: the core
+(tools, block fields, writing and editing) by default, the rest on request.
 """
 
 from __future__ import annotations
 
-GUIDE = """\
+CORE = """\
 # Logseq MCP — query & write guide
 
 This server (**dailydaniel/logseq-mcp**, file/Markdown "OG" Logseq) gives scoped
 access to a Logseq graph: **read broadly, write only inside `{prefix}/`.**
+More on a topic: `get_logseq_guide(topic=...)` — `queries` (Datalog facts,
+find_tasks), `tasks` (agent tasks, tasks in the user's journal), `worklog`,
+`setup` (a section for CLAUDE.md / AGENTS.md — only when the user asks for it).
 
 ## Tools
 - `search(query, regex?, case_sensitive?, exclude_journals?, limit?)` — full-text
@@ -23,21 +29,20 @@ access to a Logseq graph: **read broadly, write only inside `{prefix}/`.**
   (`Sep 23rd, 2026`). A page that does not exist is an error, not `[]`.
 - `find_tasks(markers?, tag?, under_tag?, page?, priority?, scope?, agent?, limit?)`
   — task blocks. `scope`: `all` | `agent` (only agent-owned) | `human` (exclude them).
-- `datascript_query(query, inputs?, rules?)` — raw Datalog (advanced).
-- `custom_query` / `list_custom_queries` — saved queries.
+- `datascript_query(query, inputs?, rules?)` — raw Datalog (advanced; read topic
+  `queries` first).
+- `custom_query(name?, inputs?)` — saved queries; with no `name` it lists them.
 - `write_note` / `set_page_properties` — write notes under `{prefix}/` only.
   `write_note(blocks=[...])` appends whole block trees (a block with its children).
-- `create_task(...)` — the ONLY way to make a task (see Tasks below).
+- `edit_blocks(edits=[...])` — replace existing blocks' content in place (read them
+  first; namespace-confined). One edit is a one-item list. See "Editing blocks".
+- `create_task(...)` — the ONLY way to make a task (topic `tasks`).
 - `set_task_status(uuid, status)` — change a task's marker.
-- `add_journal_tasks(parent, tasks)` — add tasks the USER approved to their journal,
-  under an existing block. See "Tasks in the user's journal".
-- `edit_block(uuid, old_content, new_content)` — replace ONE block's content
-  in place (read it first; namespace-confined). See "Editing one block".
-  `edit_blocks(edits=[...])` applies many such edits in one call.
-- `list_work_projects()` / `list_agents()` / `add_journal_note(text, work, agent,
-  task?)` — log what you did to TODAY's journal. Present only when `[worklog]` is
-  enabled. See "Worklog". `get_worklog_setup_template()` — only when the user asks
-  to put worklog instructions into CLAUDE.md / AGENTS.md.
+- `add_journal_tasks(parent, tasks)` — add tasks the USER approved to their
+  journal, under an existing block (topic `tasks`).
+- `list_agents()` / `add_journal_note(text, work, agent, task?)` — log what you did
+  to TODAY's journal; `list_agents` also returns the projects a note may be filed
+  under. Present only when `[worklog]` is enabled (topic `worklog`).
 
 ## Block fields
 A block comes with only the fields it actually has: a null, `[]` or `{}` field is
@@ -50,6 +55,60 @@ A namespace parent page (e.g. `{prefix}`) usually has **no blocks of its own** �
 its children are SEPARATE pages. `read_page("{prefix}")` returns `[]`; that does
 NOT mean it is empty. Use `list_pages(prefix="{prefix}")` to see the child pages.
 
+## Writing notes
+- `write_note(subpath="plan")` always lands under `{prefix}/` (-> `{prefix}/plan`).
+  Passing an already-prefixed subpath is fine (no double prefix). You cannot edit
+  pages outside `{prefix}/` — an unprefixed subpath is rewritten into it. Content
+  starting with a task marker is rejected — use `create_task` for tasks.
+- A `((uuid))` you write (here, in `edit_blocks`, `create_task`, journal tasks or a
+  worklog note) gives the referenced block a persisted `id::` line, wherever it is,
+  unless the blacklist hides it — as Logseq does for a reference made by hand, so
+  the reference survives a re-index. That is the only change outside `{prefix}/`.
+- `mode`: `append` adds a block; `replace` swaps the page content but **keeps page
+  properties** (to remove a property use `set_page_properties` with a null value).
+  write_note appends a block to a page; to change an existing block in place use
+  `edit_blocks` (below).
+- `blocks` appends block TREES in one call: each item is a string or
+  `{"content": "...", "children": [ ...same shape... ]}`, nested up to 8 levels,
+  1000 blocks per call. `content` alone can only add one flat block; use `blocks`
+  whenever a block needs children (e.g. a flashcard: the question block with the
+  answer as its children). Every top-level block gets a persisted `id::` — its uuid
+  is stable across re-indexes — and the uuids come back in `block_uuids`, in order.
+  Task markers are refused at any depth, as for `content`. Send many blocks in ONE
+  call rather than many calls: the server writes them as one transaction and reads
+  the page back; a burst of single writes can lose blocks in Logseq.
+- `write_note`'s `properties` argument only applies when the page is first CREATED;
+  on an existing page it is **ignored**. To add or change properties on an existing
+  page use `set_page_properties` (it upserts; a null value removes a property).
+- A property **value** containing `[[Page]]` or `#tag` becomes a real graph ref:
+  `set_page_properties(.., {"project": "[[Some Page]]"})` shows up in that page's
+  linked references — use it for structured links between pages. Only bare values
+  (`status:: unread`, a word-list `tags:: a, b`) stay plain strings.
+
+## Editing blocks
+- `edit_blocks(edits=[{"uuid", "old_content", "new_content"}, ...])` replaces each
+  block's whole content. Read the blocks first (`read_page`/`read_block`) and pass
+  each one's EXACT current content as `old_content` — an edit is rejected if it
+  doesn't match (you never read it, or it changed meanwhile). This is the block
+  analogue of a file edit's old/new match and guards against clobbering a
+  concurrent change.
+- `old_content` must be the block's **`raw_content`** (what read_block returns under
+  that key), NOT the cleaned `text`: raw_content keeps the leading task marker
+  (`TODO`/`DONE`) and any `key:: value` property lines. Passing the marker-stripped
+  `text` will fail the match. A block without `raw_content` has none because it
+  equals `text` — then `text` IS the exact content (see "Block fields").
+- `id::` lines are ignored in the match: Logseq (or this server) adds one to a block
+  once something references it, possibly after you read it.
+- Like other content writes it is confined to `{prefix}/`: a uuid on a page outside
+  the agent namespace is refused. To change a task's status marker use
+  `set_task_status`, not `edit_blocks`.
+- Up to 300 edits per call, NOT all-or-nothing: edits that pass apply, and the rest
+  come back in `rejected` with the reason (usually: the block changed since you read
+  it, or the edit did not persist when read back). Re-read and retry those. One
+  audit line per call.
+"""
+
+QUERIES = """\
 ## Datalog facts (verified on the live graph)
 - Page names are stored **lowercase** in `:block/name`; original casing lives in
   `:block/original-name`. `[?p :block/name "ByName"]` -> 0 results; lowercase it,
@@ -78,7 +137,9 @@ NOT mean it is empty. Use `list_pages(prefix="{prefix}")` to see the child pages
 - `page` matches blocks DIRECTLY on that page, not its namespace descendants.
 - `scope="agent"` returns only tasks owned by an agent (they reference `{prefix}/...`);
   `agent="hermes"` narrows to one. `scope="human"` excludes all agent tasks.
+"""
 
+TASKS = """\
 ## Tasks — always via create_task (write_note refuses task markers)
 `write_note` rejects any content that starts with a task marker, so the ONLY way to
 make a task is `create_task`, which enforces the structure:
@@ -112,7 +173,7 @@ TODOs as the last children of `parent`, in order, as `TODO [#P] [[page]] title`.
 - `parent` is a block uuid on a journal page, under a configured tag (e.g.
   `#_study`, `#_work/dynamo`; never `…/archive/…`): the header itself, or a
   `((ref))` to the bigger task the new ones break down. Find it with read_page on
-  the journal or `query_week_plan`.
+  the journal or a saved week-plan query (`custom_query()` lists them).
 - Pass the bare title: no marker (the server writes TODO), one line.
 - A task already open under the same tag with the same text (ignoring case, link
   brackets and priority) is not added; it comes back in `duplicates` with its uuid.
@@ -122,60 +183,9 @@ TODOs as the last children of `parent`, in order, as `TODO [#P] [[page]] title`.
 - Append-only: it never edits, moves or removes anything (only `parent` may get a
   persisted `id::` line, as Logseq adds once a block is referenced). Tasks for an
   agent to execute go in the agent namespace via `create_task` instead.
+"""
 
-## Writing notes
-- `write_note(subpath="plan")` always lands under `{prefix}/` (-> `{prefix}/plan`).
-  Passing an already-prefixed subpath is fine (no double prefix). You cannot edit
-  pages outside `{prefix}/` — an unprefixed subpath is rewritten into it. Content
-  starting with a task marker is rejected — use `create_task` for tasks.
-- A `((uuid))` you write (here, in `edit_block`, `create_task`, journal tasks or a
-  worklog note) gives the referenced block a persisted `id::` line, wherever it is,
-  unless the blacklist hides it — as Logseq does for a reference made by hand, so
-  the reference survives a re-index. That is the only change outside `{prefix}/`.
-- `mode`: `append` adds a block; `replace` swaps the page content but **keeps page
-  properties** (to remove a property use `set_page_properties` with a null value).
-  write_note appends a block to a page; to change ONE existing block in place use
-  `edit_block` (below).
-- `blocks` appends block TREES in one call: each item is a string or
-  `{"content": "...", "children": [ ...same shape... ]}`, nested up to 8 levels,
-  1000 blocks per call. `content` alone can only add one flat block; use `blocks`
-  whenever a block needs children (e.g. a flashcard: the question block with the
-  answer as its children). Every top-level block gets a persisted `id::` — its uuid
-  is stable across re-indexes — and the uuids come back in `block_uuids`, in order.
-  Task markers are refused at any depth, as for `content`. Send many blocks in ONE
-  call rather than many calls: the server writes them as one transaction and reads
-  the page back; a burst of single writes can lose blocks in Logseq.
-- `write_note`'s `properties` argument only applies when the page is first CREATED;
-  on an existing page it is **ignored**. To add or change properties on an existing
-  page use `set_page_properties` (it upserts; a null value removes a property).
-- A property **value** containing `[[Page]]` or `#tag` becomes a real graph ref:
-  `set_page_properties(.., {"project": "[[Some Page]]"})` shows up in that page's
-  linked references — use it for structured links between pages. Only bare values
-  (`status:: unread`, a word-list `tags:: a, b`) stay plain strings.
-
-## Editing one block
-- `edit_block(uuid, old_content, new_content)` replaces a block's whole content.
-  Read the block first (`read_page`/`read_block`) and pass its EXACT current content
-  as `old_content` — the edit is rejected if it doesn't match (you never read it, or
-  it changed meanwhile). This is the block analogue of a file edit's old/new match and
-  guards against clobbering a concurrent change.
-- `old_content` must be the block's **`raw_content`** (what read_block returns under
-  that key), NOT the cleaned `text`: raw_content keeps the leading task marker
-  (`TODO`/`DONE`) and any `key:: value` property lines. Passing the marker-stripped
-  `text` will fail the match. A block without `raw_content` has none because it
-  equals `text` — then `text` IS the exact content (see "Block fields").
-- `id::` lines are ignored in the match: Logseq (or this server) adds one to a block
-  once something references it, possibly after you read it.
-- Like other content writes it is confined to `{prefix}/`: a uuid on a page outside
-  the agent namespace is refused. To change a task's status marker use
-  `set_task_status`, not `edit_block`.
-- `edit_blocks(edits=[{"uuid", "old_content", "new_content"}, ...])` runs the same
-  checks per item, up to 300 per call, and is NOT all-or-nothing: edits that pass
-  apply, and the rest come back in `rejected` with the reason (usually: the block
-  changed since you read it, or the edit did not persist when read back). Re-read
-  and retry those. One audit line per batch,
-  where single edit_block calls would add one line each.
-
+WORKLOG = """\
 ## Worklog — recording what you did (only when `[worklog]` is enabled)
 `add_journal_note(text, work, agent, task?)` appends `HH:MM #<agent> <text>` to
 **today's journal**, nested under its project group and, when `task` is given,
@@ -186,7 +196,7 @@ under a `((uuid))` reference to that task — the same shape a human keeps by ha
         ((6a9eb940-758e-4966-a31d-f91e79c35f42))
           17:50 #_agents/claude/work-scout told how to update
 
-- `agent` must be one of `list_agents()`, which returns `<runtime>/<name>`
+- `agent` must be one of the `agents` from `list_agents()`, as `<runtime>/<name>`
   (`claude/work-scout`, `codex/macbook`, …) — **your own name**, the one this
   session runs as. A bare name is accepted when only one runtime has it. Agents are
   registered by a human creating their page under `_agents/`; you cannot add
@@ -194,8 +204,8 @@ under a `((uuid))` reference to that task — the same shape a human keeps by ha
   signature is written inline on the note rather than as a grouping level, so
   several agents can log against one project without splitting it. The server
   cannot tell who is calling: signing honestly is on you.
-- `work` must be one of `list_work_projects()` — read that first, do not guess a
-  project name; anything else is rejected.
+- `work` must be one of the `projects` from `list_agents()` — read them first, do
+  not guess a project name; anything else is rejected.
 - `task` must be an EXISTING task block (any marker, `DOING` included). It is not
   checked against the project — file the note under the project you are working on.
 - The **server stamps the time**. Never put a clock value in `text`, and never one
@@ -209,11 +219,26 @@ under a `((uuid))` reference to that task — the same shape a human keeps by ha
   persisted `id::` line, as Logseq adds once a block is referenced.
 """
 
+# Topics served as text. `setup` is served by the server itself (it needs the
+# worklog config), so it is listed here only to be advertised.
+TOPICS: dict[str, str] = {"queries": QUERIES, "tasks": TASKS, "worklog": WORKLOG}
+ALL_TOPICS: tuple[str, ...] = ("queries", "tasks", "worklog", "setup")
 
-def render_guide(agent_prefix: str) -> str:
-    """Fill the guide with the deployment's actual agent write-prefix.
+# The whole guide, for callers (and tests) that want every section at once.
+GUIDE = CORE + "\n" + QUERIES + "\n" + TASKS + "\n" + WORKLOG
 
-    Uses str.replace (not .format) so literal braces in the guide text — e.g. a
-    `{"project": "[[X]]"}` example — don't get parsed as format fields.
-    """
-    return GUIDE.replace("{prefix}", agent_prefix or "byAgent")
+
+def _fill(text: str, agent_prefix: str) -> str:
+    """Uses str.replace (not .format) so literal braces in the guide text — e.g. a
+    `{"project": "[[X]]"}` example — don't get parsed as format fields."""
+    return text.replace("{prefix}", agent_prefix or "byAgent")
+
+
+def render_guide(agent_prefix: str, topic: str | None = None) -> str:
+    """One topic of the guide (the core when `topic` is None), filled with the
+    deployment's actual agent write-prefix. An unknown topic is a ValueError."""
+    if topic is None:
+        return _fill(CORE, agent_prefix)
+    if topic not in TOPICS:
+        raise ValueError(f"unknown guide topic {topic!r}; topics: {', '.join(ALL_TOPICS)}")
+    return _fill(TOPICS[topic], agent_prefix)
