@@ -166,7 +166,8 @@ class PlansCfg(_Section):
     `{d}` `{dd}` `{m}` `{mm}` `{yy}` `{yyyy}` are the plan day's parts (`{dd}`, `{mm}`
     zero-padded), then the tag. Its groups are pages named `section_prefix…`."""
 
-    tag: str = Field(default="_week_plan", min_length=1, pattern=r"^[^\s#\[\]]+$")
+    # Must match the tag the user's own [queries.week_plan] looks for.
+    tag: str = Field(default="_week_plan", min_length=1, pattern=r"^[\w.-]+(/[\w.-]+)*$")
     title: str = Field(default="plan for week {d}/{mm}/{yy}", min_length=1)
     section_prefix: str = Field(default="_", min_length=1, pattern=r"^[\w.-]+$")  # what a `#tag` is made of (normalize.py)
 
@@ -181,8 +182,12 @@ class PlansCfg(_Section):
         unknown = fields - {"d", "dd", "m", "mm", "yy", "yyyy"}
         if unknown:
             raise ValueError(f"title: unknown field(s) {', '.join(sorted(unknown))}")
-        if "\n" in self.title or "\r" in self.title:
-            raise ValueError("title: one line")
+        if "\n" in self.title or "\r" in self.title or not self.title.strip():
+            raise ValueError("title: one non-empty line")
+        try:  # format specs ({d:abc}) are caught here, not on the first POST /plans
+            self.title.format(d=1, dd="01", m=1, mm="01", yy="26", yyyy="2026")
+        except (KeyError, ValueError, IndexError) as exc:
+            raise ValueError(f"title: {exc}") from exc
         return self
 
 

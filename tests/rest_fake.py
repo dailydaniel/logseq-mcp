@@ -410,7 +410,8 @@ class FakeLogseq:
                 yield b
                 for c in b.children:
                     yield from descendants(self.blocks[c])
-            tag = (re.search(r";fake-plan (\S+)", dq) or re.search(r"(_week_plan)", "_week_plan")).group(1)
+            m = re.search(r";fake-plan ([^\s\]]+)", dq)
+            tag = m.group(1) if m else "_week_plan"
             roots = [b for b in self.blocks.values() if tag in self._refs(b)]
             return [[self._pulled(d)] for r in roots for d in descendants(r)]
         m = re.search(r";fake-(marker|nopage) (\w+)", dq)

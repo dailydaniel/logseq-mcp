@@ -192,9 +192,11 @@ async def meta(request: Request) -> JSONResponse:
         "today": datetime.date.today().isoformat(),
     }
     try:
-        body["config"] = app_config(_reader(request).config)
+        cfg = _reader(request).config
     except RuntimeError:  # no config loaded (a bare test app): the app falls back to its defaults
-        pass
+        log.warning("GET /meta without a loaded config: no `config` sent")
+    else:
+        body["config"] = app_config(cfg)
     return JSONResponse(body)
 
 

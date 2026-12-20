@@ -37,8 +37,6 @@ from .blocks import (
 )
 
 OPEN_MARKERS = ("TODO", "DOING", "NOW", "LATER", "WAITING")
-# The default tag that starts a week plan (`[plans].tag`; the `week_plan` query finds its latest day).
-WEEK_PLAN_TAG = PlansCfg().tag
 _REF_ONLY_RE = re.compile(r"^\(\(([0-9a-fA-F-]{36})\)\)$")
 _PLAN_DAYS_TRIED = 4
 

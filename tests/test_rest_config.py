@@ -97,6 +97,10 @@ def test_defaults_are_what_the_server_did_before(tmp_path) -> None:
     '[plans]\ntitle = "week {d"',
     '[plans]\ntag = "week plan"',
     '[plans]\ntag = "#plan"',
+    '[plans]\ntag = "a/"',
+    '[plans]\ntitle = "w {d:abc}"',
+    '[plans]\ntitle = "w {d:{x}}"',
+    '[plans]\ntitle = "   "',
     '[plans]\nsection_prefix = ""',
     '[plans]\nsection_prefix = "a/"',
     '[plans]\nsection_prefix = "@"',
@@ -182,8 +186,10 @@ def test_sections_take_the_configured_prefix_and_leave_out_the_plan_tag(custom) 
 
 def test_today_finds_the_plan_by_the_configured_tag(custom) -> None:
     api, _ = custom
-    plans = api.get("/app/v1/today?date=2026-01-02").json()["plans"]
+    today = api.get("/app/v1/today?date=2026-01-02").json()
+    plans = today["plans"]
     assert [p["text"] for p in plans] == ["Week of 2025-12-28 #plan"]
+    assert [t["text"] for t in today["week_plan"]] == ["plan task"]  # the configured query's flat list
     assert [i["task"]["text"] for g in plans[0]["groups"] for i in g["items"]] == ["plan task"]
 
 

@@ -91,8 +91,9 @@ class _Done:
 # -- pure -----------------------------------------------------------------------
 
 
-def plan_title(day: datetime.date, plans: PlansCfg = PlansCfg()) -> str:
+def plan_title(day: datetime.date, plans: Optional[PlansCfg] = None) -> str:
     """`[plans].title` for `day`, then the plan tag: `plan for week 8/12/26 #_week_plan` by default."""
+    plans = plans or PlansCfg()
     title = plans.title.format(
         d=day.day, dd=f"{day.day:02d}", m=day.month, mm=f"{day.month:02d}",
         yy=f"{day.year % 100:02d}", yyyy=f"{day.year:04d}",
