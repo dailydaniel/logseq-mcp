@@ -40,6 +40,10 @@ OPEN_MARKERS = ("TODO", "DOING", "NOW", "LATER", "WAITING")
 _REF_ONLY_RE = re.compile(r"^\(\(([0-9a-fA-F-]{36})\)\)$")
 _PLAN_DAYS_TRIED = 4
 _RANK = {"A": 0, "B": 1, "C": 2}
+# The default plan's "soon": at most this many tasks, of which up to _SOON_WRITTEN undated
+# ones written lately keep their place however many dated ones there are.
+_SOON_MAX = 50
+_SOON_WRITTEN = 15
 # What the default plan's "now" holds when the `now` query is not configured.
 _NOW_MARKERS = ("DOING", "NOW")
 
@@ -616,32 +620,42 @@ class Reader:
         }
         soon: list[dict] = []
         if not has_plan:
-            soon = self._soon(open_tasks, day)
+            soon = self._soon(open_tasks, day, {t["uuid"] for t in now})
             out["soon"] = soon
         out["cards_due"] = await self.cards_due()
         out["resolved"] = await self.resolved(week_plan + now + plan_tasks + soon)
         return out
 
-    def _soon(self, tasks: list[dict], day: datetime.date) -> list[dict]:
-        """Open tasks coming up (not DOING/NOW): dated within `[plans].soon_days` or overdue,
-        earliest first; then those written in the journal in the last `soon_days` days,
-        newest day first. At most 50."""
+    def _soon(self, tasks: list[dict], day: datetime.date, now: set) -> list[dict]:
+        """Open tasks coming up, other than those in `now`: dated within `[plans].soon_days`
+        of `day` or overdue, earliest first; then undated ones written on a journal page of
+        the last `soon_days` days, newest day first. At most _SOON_MAX: past that, the
+        oldest overdue ones go first, and up to _SOON_WRITTEN written ones always stay."""
         days = getattr(self.config, "plans", PlansCfg()).soon_days
+        today = day.isoformat()
         until = (day + datetime.timedelta(days=days)).isoformat()
         since = (day - datetime.timedelta(days=days)).isoformat()
-        dated, written = [], []
+        overdue, upcoming, written = [], [], []
         for t in tasks:
-            if t["marker"] in _NOW_MARKERS:
+            if t["uuid"] in now:
                 continue
             when = min((d for d in (t["scheduled"], t["deadline"]) if d), default=None)
-            if when is not None and when <= until:
-                dated.append((when, t))
-            elif when is None and t["journal_day"] and since <= t["journal_day"] <= day.isoformat():
+            if when is not None and when < today:
+                overdue.append((when, t))
+            elif when is not None and when <= until:
+                upcoming.append((when, t))
+            elif when is None and t["journal_day"] and since <= t["journal_day"] <= today:
                 written.append(t)
-        dated.sort(key=lambda p: (p[0], _RANK.get(p[1]["priority"] or "", 3)))
+        by_date = lambda p: (p[0], _RANK.get(p[1]["priority"] or "", 3))  # noqa: E731
+        overdue.sort(key=by_date)
+        upcoming.sort(key=by_date)
         written.sort(key=lambda t: _RANK.get(t["priority"] or "", 3))
         written.sort(key=lambda t: t["journal_day"], reverse=True)  # stable: newest day, then priority
-        return ([t for _, t in dated] + written)[:50]
+        room = _SOON_MAX - min(len(written), _SOON_WRITTEN)
+        upcoming = upcoming[:room]
+        overdue = overdue[len(overdue) - min(len(overdue), room - len(upcoming)):]  # the most recent ones
+        dated = [t for _, t in overdue + upcoming]
+        return dated + written[:_SOON_MAX - len(dated)]
 
     # -- week plan --------------------------------------------------------------
 

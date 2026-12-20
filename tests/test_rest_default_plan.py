@@ -103,6 +103,43 @@ def test_the_default_now_alone(tmp_path, graph) -> None:
     assert "soon" not in body and texts(body["now"]) == ["call the bank", "write the parser"]
 
 
+def test_the_owners_now_query_is_kept_out_of_soon(tmp_path, graph) -> None:
+    # A `now` query that returns a TODO: that task is in now, not in soon; a DOING task the
+    # query leaves out is in neither (it has no date and was not written lately).
+    cfg = load_config(None)
+    cfg.blacklist.pages = ["secret"]
+    cfg.queries["now"] = _query("now", ";fake-marker TODO")
+    body = make_api(tmp_path, graph, cfg).get("/app/v1/today", params={"date": TODAY}).json()
+    now = set(texts(body["now"]))
+    assert "ship it" in now and not now & set(texts(body["soon"]))
+    assert "write the parser" not in texts(body["soon"])
+
+
+def test_the_earlier_of_two_dates_counts(tmp_path) -> None:
+    g = FakeLogseq()
+    p = g.page("Backlog")
+    g.block(p, "TODO both dates\nSCHEDULED: <2026-02-01 Sun>\nDEADLINE: <2026-01-12 Mon>", n=1)
+    g.block(p, "TODO with a time and a repeater\nSCHEDULED: <2026-01-11 Sun 10:00 .+1w>", n=2)
+    body = make_api(tmp_path, g, load_config(None)).get("/app/v1/today", params={"date": TODAY}).json()
+    assert texts(body["soon"]) == ["with a time and a repeater", "both dates"]
+
+
+def test_past_the_cap_the_oldest_overdue_go_first(tmp_path) -> None:
+    g = FakeLogseq()
+    p = g.page("Backlog")
+    for i in range(60):  # overdue: Nov 1st … Dec 30th 2025
+        day = datetime.date(2025, 11, 1) + datetime.timedelta(days=i)
+        g.block(p, f"TODO old {i:02d}\nDEADLINE: <{day.isoformat()} Mon>", n=100 + i)
+    g.block(p, "TODO upcoming\nSCHEDULED: <2026-01-12 Mon>", n=1)
+    j = g.page("Jan 9th, 2026", journal_day=20260109)
+    for i in range(20):
+        g.block(j, f"TODO written {i:02d}", n=200 + i)
+    soon = texts(make_api(tmp_path, g, load_config(None)).get("/app/v1/today", params={"date": TODAY}).json()["soon"])
+    assert len(soon) == 50
+    assert soon[-16] == "upcoming" and soon[:34] == [f"old {i:02d}" for i in range(26, 60)]
+    assert sum(t.startswith("written") for t in soon) == 15
+
+
 def test_soon_days_is_checked_at_load(tmp_path) -> None:
     from mcp_server_logseq.config import ConfigError
     for bad in ("0", "61", '"x"'):
