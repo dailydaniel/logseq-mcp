@@ -47,7 +47,10 @@ MAX_GROUPS = 30
 MAX_ITEMS = 100
 TEXT_MAX = 2000
 
-_PLAIN_TAG_RE = re.compile(r"^[^\s#\[\](),]+$")
+# A plain `#name` only when the whole name is what a tag word may hold (as
+# normalize's tag parser reads it) and Logseq would not cut it at the end.
+_PLAIN_TAG_RE = re.compile(r"^[\w/_.-]+$")
+_PRIORITY_LEAD_RE = re.compile(r"^\[#[A-Za-z]\]")
 
 
 @dataclass
@@ -94,7 +97,7 @@ def plan_title(day: datetime.date) -> str:
 
 def section_tag(name: str) -> str:
     """`#name`, or `#[[name]]` when the name would end a plain tag early."""
-    if _PLAIN_TAG_RE.match(name) and name[-1] not in ".,;:!?\"'":
+    if _PLAIN_TAG_RE.match(name) and name[-1] not in ".-":
         return f"#{name}"
     return f"#[[{name}]]"
 
@@ -137,6 +140,8 @@ def _item(value: Any, where: str) -> Item:
         raise BadRequest(f"{where}.text is longer than {TEXT_MAX} characters")
     if parse_marker(text + " ")[0] is not None:
         raise BadRequest(f"{where}.text starts with a task marker: send the bare text, the server writes TODO")
+    if _PRIORITY_LEAD_RE.match(text):
+        raise BadRequest(f"{where}.text starts with a priority: send it as priority")
     if f"(({item.id}))" in text.lower():
         raise BadRequest(f"{where}.text refers to its own block")
     priority = value.get("priority")
@@ -162,7 +167,8 @@ def parse_groups(value: Any, taken: tuple[str, ...] = ()) -> list[Group]:
         if not isinstance(section, str) or not section.strip():
             raise BadRequest(f"{where}.section must be a page name")
         section = section.strip().removeprefix("#").removeprefix("[[").removesuffix("]]").strip()
-        if not section or "\n" in section or "[" in section or "]" in section:
+        if (not section or "\n" in section or "[" in section or "]" in section
+                or section.startswith("/") or section.endswith("/") or "//" in section):
             raise BadRequest(f"{where}.section must be a page name")
         items = raw["items"]
         if not isinstance(items, list) or not items:
@@ -218,6 +224,8 @@ class PlanWriter:
                 if other is not None:
                     raise Conflict(other, "this day already has a week plan; add to it instead")
             await self._check(reader, groups)
+            writes = self._plan_writes(plan_id, [], groups)
+            await self._skippable(writes)  # any id already taken: 422 before anything is written
             if name is None:
                 await self.backend.call(
                     "logseq.Editor.createPage",
@@ -230,7 +238,7 @@ class PlanWriter:
                 if (await reader.blacklist()).is_page_excluded(name):
                     raise NotFound()
             await self.w._append(name, title, plan_id)
-            await self._write_groups(reader, plan_id, [], groups)
+            await self._write(plan_id, writes, set())
             return 201, await self._answer(plan_id)
 
     async def add(self, plan_id: str, groups: list[Group]) -> tuple[int, dict]:
@@ -277,13 +285,13 @@ class PlanWriter:
 
     @staticmethod
     def _plan_on(page: dict) -> Optional[dict]:
-        """The first block on a page tagged as a week plan, if any."""
+        """The first block on a page tagged as a week plan (and not a task), if any."""
         def find(blocks: list[dict]) -> Optional[dict]:
             for b in blocks:
                 if b["redacted"]:
                     continue
-                if Reader._tags_plan(b["refs"]["tags"], b["refs"]["pages"]):
-                    return b
+                if Reader._tags_plan(b["refs"]["tags"], b["refs"]["pages"]) and not b["marker"]:
+                    return b  # a task line tagged as a plan takes no groups: not in the way
                 hit = find(b["children"])
                 if hit is not None:
                     return hit
@@ -308,8 +316,8 @@ class PlanWriter:
                 found.setdefault(canon_page_name(name), (child["uuid"].lower(), tasks))
         return found
 
-    async def _write_groups(self, reader: Reader, plan_id: str, children: list[dict],
-                            groups: list[Group]) -> _Done:
+    def _plan_writes(self, plan_id: str, children: list[dict], groups: list[Group]) -> list[_Write]:
+        """The blocks to write, in order: new groups, and items not already in their group."""
         existing = self._groups_in(children)
         plan: list[_Write] = []
         for g in groups:
@@ -326,19 +334,36 @@ class PlanWriter:
                         continue  # already in this group (or sent twice)
                     tasks.add(item.ref)
                 plan.append(_Write(item.id, parent, item.content))
+        return plan
 
-        done = _Done()
+    async def _skippable(self, writes: list[_Write]) -> set[str]:
+        """Ids already written by an earlier try (same parent, same text). An id taken
+        by any other block is a 422 — raised before anything of this request is written."""
+        done: set[str] = set()
         db_ids: dict[str, int] = {}
-        for write in plan:
+        for write in writes:
             raw = await self.backend.call("logseq.Editor.getBlock", [write.id, {"includeChildren": False}])
-            if isinstance(raw, dict) and raw.get("uuid"):
-                if (await self._db_id(write.parent, db_ids) != _parent_id(raw)
-                        or comparable(raw.get("content") or "") != comparable(write.content)):
-                    raise Unprocessable("client_id_reused", f"block {write.id} exists elsewhere or with other text")
-                continue  # written by an earlier try
+            if not (isinstance(raw, dict) and raw.get("uuid")):
+                continue
+            parent = await self._db_id(write.parent, db_ids)
+            if (parent is None or parent != _parent_id(raw)
+                    or comparable(raw.get("content") or "") != comparable(write.content)):
+                raise Unprocessable("client_id_reused", f"block {write.id} exists elsewhere or with other text")
+            done.add(write.id)
+        return done
+
+    async def _write_groups(self, reader: Reader, plan_id: str, children: list[dict],
+                            groups: list[Group]) -> _Done:
+        writes = self._plan_writes(plan_id, children, groups)
+        return await self._write(plan_id, writes, await self._skippable(writes))
+
+    async def _write(self, plan_id: str, writes: list[_Write], skip: set[str]) -> _Done:
+        done = _Done()
+        for write in writes:
+            if write.id in skip:
+                continue
             await self.w._append(write.parent, write.content, write.id)
             done.written.append(write)
-
         if done.written:
             if self.w.settle:
                 await asyncio.sleep(self.w.settle)

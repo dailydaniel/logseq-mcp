@@ -51,12 +51,13 @@ _SECTION_PAGES_QUERY = (
     '[:find ?name :where [?p :block/name ?n] [(clojure.string/starts-with? ?n "_")] '
     "[?p :block/original-name ?name]]"
 )
-# How plans have used them: a plan's direct children and the `_…` pages they reference.
+# How plans have used them: each plan's direct children (groups, as a rule), with their
+# text — the sections are read from it, not from `:block/refs`, where Logseq also puts a
+# tag's namespace parents (`#_work/dynamo` refs `_work` too).
 _SECTION_USE_QUERY = (
-    f'[:find ?g ?n ?d ?pn :where [?wp :block/name "{WEEK_PLAN_TAG}"] [?plan :block/refs ?wp] '
-    "[?g :block/parent ?plan] [?g :block/refs ?t] [?t :block/name ?n] "
-    '[(clojure.string/starts-with? ?n "_")] [?plan :block/page ?p] '
-    "[?p :block/journal-day ?d] [?p :block/name ?pn]]"
+    f'[:find ?gu ?gc ?d ?pn :where [?wp :block/name "{WEEK_PLAN_TAG}"] [?plan :block/refs ?wp] '
+    "[?g :block/parent ?plan] [?g :block/uuid ?gu] [?g :block/content ?gc] "
+    "[?plan :block/page ?p] [?p :block/journal-day ?d] [?p :block/name ?pn]]"
 )
 SEARCH_LIMIT = 50
 SEARCH_LIMIT_MAX = 200
@@ -640,8 +641,12 @@ class Reader:
             if not (isinstance(row, list) and len(row) >= 4 and isinstance(row[1], str)
                     and isinstance(row[2], int) and isinstance(row[3], str)):
                 continue
-            if row[1] in names and not bl.is_page_excluded(row[3]):
-                used.setdefault(row[1], []).append(row[2])
+            norm = normalize_block({"uuid": str(row[0]), "content": row[1]})
+            if bl.is_page_excluded(row[3]) or bl.is_block_excluded(norm):
+                continue  # a hidden group counts for nothing
+            for c in {canon_page_name(n) for n in norm["tags"] + norm["page_refs"]}:
+                if c in names:
+                    used.setdefault(c, []).append(row[2])
         sections = [
             {"name": name, "used": len(used.get(c, [])),
              "last_used": iso_day(max(used[c])) if used.get(c) else None}

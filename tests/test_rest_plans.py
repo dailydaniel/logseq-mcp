@@ -94,6 +94,8 @@ def test_title_and_tags_are_written_as_the_owner_writes_them() -> None:
     assert section_tag("_work/dynamo") == "#_work/dynamo"
     assert section_tag("_life/my things") == "#[[_life/my things]]"
     assert section_tag("_study.") == "#[[_study.]]"
+    for odd in ("_it's", "_x:y", "_C++", "_a,b", "_x-"):
+        assert section_tag(odd) == f"#[[{odd}]]"
 
 
 @pytest.mark.parametrize("groups, message", [
@@ -110,6 +112,8 @@ def test_title_and_tags_are_written_as_the_owner_writes_them() -> None:
     ([{"section": "_a", "id": G1, "items": [{"id": I1, "text": "x"}]},
       {"section": "_A", "id": G2, "items": [{"id": I2, "text": "y"}]}], "twice"),
     ([{"section": "_a", "id": G1, "items": [{"id": I1, "text": "x"}], "extra": 1}], "unknown"),
+    ([{"section": "_a", "id": G1, "items": [{"id": I1, "text": "[#A] x"}]}], "priority"),
+    ([{"section": "_x/", "id": G1, "items": [{"id": I1, "text": "x"}]}], "page name"),
 ])
 def test_bad_groups_are_refused_whole(groups, message) -> None:
     with pytest.raises(BadRequest, match=message):
@@ -124,6 +128,7 @@ def test_sections_are_the_underscore_pages_without_meta_tags_or_hidden_ones(api,
     root = graph.block(day, "plan for week 29/12/25 #_week_plan")
     graph.block(day, "#_study", parent=root.id)
     graph.block(day, "#[[_secret stuff]]", parent=root.id)
+    graph.block(day, "#_work/acme about [[secret]]", parent=root.id)  # hidden: counts for nothing
     old = graph.page("Dec 1st, 2025", journal_day=20251201)
     root = graph.block(old, "plan for week 1/12/25 #_week_plan")
     graph.block(old, "#_work/acme", parent=root.id)
@@ -205,9 +210,30 @@ def test_an_id_taken_by_another_block_is_422(api, graph) -> None:
     assert err(r) == (422, "client_id_reused")
 
 
-def test_an_item_id_taken_elsewhere_is_422(api, graph) -> None:
-    r = new_plan(api, groups=[{"section": "_study", "id": G1, "items": [{"id": uid(12), "text": "x"}]}])
+def test_an_item_id_taken_elsewhere_is_422_and_nothing_is_written(api, graph) -> None:
+    before = len(graph.writes)
+    r = new_plan(api, groups=[
+        {"section": "_work/acme", "id": G1, "items": [{"id": I1, "text": "fine"}]},
+        {"section": "_study", "id": G2, "items": [{"id": uid(12), "text": "x"}]},
+    ])
     assert err(r) == (422, "client_id_reused")
+    assert graph.writes[before:] == []
+    assert graph.block_by_uuid(P) is None
+
+
+def test_adding_with_an_id_taken_elsewhere_writes_nothing(api, graph, plan) -> None:
+    before = len(graph.writes)
+    r = add(api, plan, [
+        {"section": "_study", "id": G1, "items": [{"id": I1, "text": "fine"}]},
+        {"section": "_work/acme", "id": G2, "items": [{"id": uid(12), "text": "x"}]},
+    ])
+    assert err(r) == (422, "client_id_reused")
+    assert graph.writes[before:] == []
+
+
+def test_a_task_line_plan_does_not_block_a_new_plan(api, graph) -> None:
+    graph.block(graph._page_by_name(JOURNAL).id, "TODO the one thing #_week_plan", n=71)
+    assert new_plan(api).status_code == 201
 
 
 @pytest.mark.parametrize("section, code", [
@@ -320,3 +346,12 @@ def test_plan_writes_are_audited(api, tmp_path, graph, plan) -> None:
         ("POST /plans/groups", plan, 200),
         ("POST /plans", P, 201),
     ]
+
+
+def test_a_section_with_odd_characters_is_found_again_when_adding(api, graph) -> None:
+    graph.page("_x:y")
+    r = new_plan(api, groups=[{"section": "_x:y", "id": G1, "items": [{"id": I1, "text": "a"}]}])
+    assert r.status_code == 201, r.text
+    r = add(api, P, [{"section": "_x:y", "id": G2, "items": [{"id": I2, "text": "b"}]}])
+    assert r.status_code == 200, r.text
+    assert subtree(graph, P)[1] == [["#[[_x:y]]", [["TODO a", []], ["TODO b", []]]]]

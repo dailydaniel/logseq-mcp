@@ -331,14 +331,14 @@ or removed.
 
 | Call | Body → response |
 | --- | --- |
-| `GET /app/v1/plans/sections` | `{sections: [{name, used, last_used}]}` — the pages a plan may group by: every visible page whose name starts with `_`, except the meta tags and the pages under them (`_week_plan`, the agents' registry `[worklog].agent_namespace`, the worklog root tag). `used` counts the plan lines that reference it (groups, as a rule), `last_used` is the newest such plan's day (`null` if never). Most recently used first, then most used, then by name |
-| `POST /app/v1/plans` | `{id, date, groups: [Group]}` → 201 / 200 `{plan: Plan, resolved}`. A new plan at the end of `date`'s journal (created if missing), titled after that day. `id` is the plan block's uuid, minted by the app like a `client_id`. 409 if the day already has a week plan (`current`: its block) — add to it instead |
+| `GET /app/v1/plans/sections` | `{sections: [{name, used, last_used}]}` — the pages a plan may group by: every visible page whose name starts with `_`, except the meta tags and the pages under them (`_week_plan`, the agents' registry `[worklog].agent_namespace`, the worklog root tag). `used` counts the visible plan lines (groups, as a rule) whose text links or tags it — not its namespace children's — and `last_used` is the newest such plan's day (`null` if never). Most recently used first, then most used, then by name |
+| `POST /app/v1/plans` | `{id, date, groups: [Group]}` → 201 / 200 `{plan: Plan, resolved}`. A new plan at the end of `date`'s journal (created if missing), titled after that day. `id` is the plan block's uuid, minted by the app like a `client_id`. 409 if the day already has a week plan (`current`: its block) — add to it instead; a task line tagged `#_week_plan` does not count, it takes no groups |
 | `POST /app/v1/plans/{uuid}/groups` | `{groups: [Group]}` → 200 `{plan, resolved}`. A group whose section the plan already has gets its items at that group's end; any other group goes at the plan's end. `{uuid}` must be a block tagged `#_week_plan` that is not itself a task (400) |
 
 ```
 Group = { section: string,  // a name from /plans/sections; written as `#section` (`#[[…]]` if needed)
           id: uuid,         // the new group block's uuid; unused when the plan has that section
-          items: [Item] }   // 1–100
+          items: [Item] }   // 1–100; a name a tag word cannot hold is written `#[[…]]`
 Item  = { id: uuid, ref: uuid }                                   // a line `((ref))`: a visible task
       | { id: uuid, text: string, priority?: "A"|"B"|"C"|null }   // a new task `TODO [#P] text`
 ```
@@ -348,13 +348,16 @@ Item  = { id: uuid, ref: uuid }                                   // a line `((r
   meta tag (400), and not hidden (404); a `ref` is a visible task — a block with
   a marker (missing or hidden: 404; not a task: 400); a `text` is one line
   without a marker of its own (the server writes `TODO`), and a text that would
-  reference a hidden page is a 404, as for other writes. Every new block needs
-  its own id (400).
+  reference a hidden page is a 404, as for other writes; a leading `[#A]` goes
+  in `priority` (400). Every new block needs its own id (400), and an id that
+  another block already has is a 422 `client_id_reused` — all before the first
+  write.
 - **Idempotent through the ids.** On a retry, a block whose id already exists
   under the same parent with the same text is skipped; elsewhere or with other
   text → 422 `client_id_reused`. So a plan cut short by a lost connection is
   finished by sending the same request again. A `POST /plans` whose plan block
-  exists answers 200 and writes what is missing.
+  exists answers 200 and writes what is missing. A resend with a changed body is
+  not refused: what is new in it is added, like `POST /plans/{uuid}/groups`.
 - **No duplicate tasks in a group:** a `ref` to a task the group already holds
   (as a `((ref))` line or as the task itself), or sent twice, is skipped.
 - **Read back:** every new block must be under its parent afterwards, or the
