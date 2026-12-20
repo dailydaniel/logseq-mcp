@@ -203,3 +203,22 @@ def test_edit_blocks_reports_an_edit_logseq_dropped() -> None:
 def test_edit_blocks_needs_a_list() -> None:
     with pytest.raises(WriteError, match="non-empty list"):
         asyncio.run(edit_blocks(_cfg(), FakeClient(), []))
+
+
+def test_edit_blocks_read_back_ignores_an_id_line_logseq_keeps() -> None:
+    uid = "6a9eb940-758e-4966-a31d-f91e79c35f42"
+    client = FakeClient({"a": {"content": f"Q a #card\nid:: {uid}", "page": {"id": 1}}})
+    original = client.call
+
+    async def keeps_id(method, args=None):  # updateBlock keeps the id:: line, as Logseq does
+        out = await original(method, args)
+        if method == "logseq.Editor.updateBlock":
+            client.blocks[args[0]]["content"] += f"\nid:: {uid}"
+        return out
+
+    client.call = keeps_id
+    res = asyncio.run(edit_blocks(_cfg(), client, [
+        {"uuid": "a", "old_content": "Q a #card", "new_content": "Q a #card\ncard-repeats:: 1"},
+    ]))
+    assert res["applied"] == [{"uuid": "a", "page": "byAgent/cards/x"}]
+    assert res["rejected"] == []

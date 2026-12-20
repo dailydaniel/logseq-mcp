@@ -332,7 +332,8 @@ indented, fully-keyed form.
   a `null` value removes one).
 - **edit_block** — replace one block's content (`uuid`, `old_content`,
   `new_content`). Read-before-write is enforced: the edit is rejected unless
-  `old_content` matches the block's exact current content. Agent namespace only.
+  `old_content` matches the block's exact current content (`id::` lines aside).
+  Agent namespace only.
 - **edit_blocks** — many `edit_block` edits in one call (`edits`), checked per item:
   the ones that pass apply and are read back, the rest come back as `rejected` with
   the reason. One audit line per batch.
@@ -348,9 +349,29 @@ indented, fully-keyed form.
   existing block (`parent`, `tasks`: each a title or `{title, priority?, page?}` →
   `TODO [#P] [[page]] title`). The parent must be on a journal page and under a tag
   from `[tasks].journal_tags` (`#_study`, `#_work/…`, never `…/archive/…`) — a
-  category header or a `((ref))` to a bigger task in the weekly plan. Append-only,
-  one transaction, read back; a task already open under the same tag (same text,
-  ignoring case, links and priority) is skipped and reported with its uuid.
+  category header or a `((ref))` to a bigger task in the weekly plan. Append-only
+  (only `parent` may get an `id::`, see below), one transaction, read back; a task
+  already open under the same tag (same text, ignoring case, links and priority)
+  is skipped and reported with its uuid.
+
+### Block references keep working after a re-index
+In a file graph a block keeps its uuid across a re-index only through an `id::`
+line. Logseq's editor writes that line when you make a reference by hand; writes
+through its plugin API do not. So every `((uuid))` this server writes — in a
+tool's content (`write_note`, `edit_block(s)`, `create_task` with `blocks_on`,
+journal tasks, worklog notes), in an audit line (`edited block ((…))`, `moved
+task ((…))`, `added N tasks under ((…))`), as a worklog task anchor, or from the
+app — gives the block it references an `id::` when it has none, with
+`upsertBlockProperty`. This writes outside the agent namespace: any block an
+agent mentions as `((its uuid))`, or whose status it moves, can get the line in
+your own page — the same line Logseq writes when you reference that block by hand.
+A page's properties block is left alone, and so is a block hidden by the
+blacklist. Best effort, after the write: a failure is logged and never
+fails it.
+
+Because that line can appear after an agent read a block, `edit_block` and
+`edit_blocks` ignore `id::` lines when they match `old_content` and read back the
+edit; Logseq adds the same line when you reference an agent's block by hand.
 
 ### Worklog (today's journal; `[worklog].enabled`)
 An agent that does work should be able to say so where the rest of the work is
@@ -403,7 +424,8 @@ opens a fresh one — so the day reads in the order things happened, at the pric
 repeated headers when work interleaves.
 
 Like `add_journal_tasks`, it writes outside `agent_write_prefix`, so it trades
-path confinement for a narrow contract: **append-only**, **today's journal only**,
+path confinement for a narrow contract: **append-only** (the referenced task may
+get an `id::` line, see "Block references"), **today's journal only**,
 everything it creates lives under a `root_block`, `work` must come from the enum,
 `task` must be an existing task block, and **the server stamps the time** (a caller
 cannot pass one, so a resumed agent can't log a remembered clock). Text starting

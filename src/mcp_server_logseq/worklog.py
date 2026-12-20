@@ -4,7 +4,8 @@ This is the only write channel that lands OUTSIDE the agent namespace, so the
 path confinement of `writes.resolve_agent_path` does not protect it. Its safety
 rests instead on a deliberately narrow contract:
 
-  * **append-only** — an existing block is never edited or removed;
+  * **append-only** — an existing block is never edited or removed (the task an
+    anchor references may get a persisted `id::` line, as Logseq's editor adds);
   * **today's journal only** — the page is resolved from `:block/journal-day`
     and can never be named by the caller;
   * **one root** — every block it creates lives under a single dedicated root
@@ -45,6 +46,7 @@ from .client import LogseqClient
 from .config import AppConfig, WorklogCfg, _edn_dumps
 from .journal import today_journal_page
 from .normalize import parse_marker
+from .refs import ensure_ids
 
 
 class WorklogError(Exception):
@@ -383,6 +385,11 @@ async def add_journal_note(
     signature = tag_ref(f"{wl.agent_namespace.strip('/')}/{signer}")
     note_line = f"{stamp:%H:%M} {signature} {body}"
     note_uuid = await _append_child(client, parent_uuid, parent_children, note_line)
+    if task_uuid:
+        # The anchor is a ((ref)): the task needs a persisted id to survive a re-index
+        # (also for anchors written before the server did this). After the note, so a
+        # slow or failing id write never holds the note back.
+        await ensure_ids(client.call, [task_uuid], config)
 
     return {
         "page": page,

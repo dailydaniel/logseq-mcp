@@ -7,7 +7,8 @@ land where the user keeps tasks by hand: in a journal, under a category header
 The server cannot see that approval, so it enforces the shape instead:
 
   * **append-only** — new blocks become the last children of `parent`; nothing
-    that exists is edited, moved or removed;
+    that exists is edited, moved or removed (only `parent` may get a persisted
+    `id::` line, because the audit line references it);
   * **journals only** — `parent` must sit on a journal page;
   * **configured subtrees only** — `parent`, or a block above it, must carry a tag
     at or under one of `[tasks].journal_tags` (`_study`, or `_work` for

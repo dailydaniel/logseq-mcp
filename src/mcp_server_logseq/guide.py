@@ -119,14 +119,19 @@ TODOs as the last children of `parent`, in order, as `TODO [#P] [[page]] title`.
   The server only catches exact repeats — search for similar tasks yourself before
   proposing a list.
 - `added` returns each new task's uuid: keep them for `set_task_status`.
-- Append-only: it never edits, moves or removes anything. Tasks for an agent to
-  execute go in the agent namespace via `create_task` instead.
+- Append-only: it never edits, moves or removes anything (only `parent` may get a
+  persisted `id::` line, as Logseq adds once a block is referenced). Tasks for an
+  agent to execute go in the agent namespace via `create_task` instead.
 
 ## Writing notes
 - `write_note(subpath="plan")` always lands under `{prefix}/` (-> `{prefix}/plan`).
   Passing an already-prefixed subpath is fine (no double prefix). You cannot edit
   pages outside `{prefix}/` — an unprefixed subpath is rewritten into it. Content
   starting with a task marker is rejected — use `create_task` for tasks.
+- A `((uuid))` you write (here, in `edit_block`, `create_task`, journal tasks or a
+  worklog note) gives the referenced block a persisted `id::` line, wherever it is,
+  unless the blacklist hides it — as Logseq does for a reference made by hand, so
+  the reference survives a re-index. That is the only change outside `{prefix}/`.
 - `mode`: `append` adds a block; `replace` swaps the page content but **keeps page
   properties** (to remove a property use `set_page_properties` with a null value).
   write_note appends a block to a page; to change ONE existing block in place use
@@ -159,6 +164,8 @@ TODOs as the last children of `parent`, in order, as `TODO [#P] [[page]] title`.
   (`TODO`/`DONE`) and any `key:: value` property lines. Passing the marker-stripped
   `text` will fail the match. A block without `raw_content` has none because it
   equals `text` — then `text` IS the exact content (see "Block fields").
+- `id::` lines are ignored in the match: Logseq (or this server) adds one to a block
+  once something references it, possibly after you read it.
 - Like other content writes it is confined to `{prefix}/`: a uuid on a page outside
   the agent namespace is refused. To change a task's status marker use
   `set_task_status`, not `edit_block`.
@@ -198,7 +205,8 @@ under a `((uuid))` reference to that task — the same shape a human keeps by ha
 - It is one of the two channels that write OUTSIDE `{prefix}/` (the other is
   `add_journal_tasks`), so it is deliberately narrow: append-only, today's journal
   only, and everything it creates lives under the single worklog root block. It can
-  never edit or delete anything.
+  never edit or delete anything; a block it references (the task) may get a
+  persisted `id::` line, as Logseq adds once a block is referenced.
 """
 
 

@@ -507,3 +507,16 @@ def test_setup_template_uses_the_configured_namespaces(tmp_path: Path) -> None:
 def test_setup_template_needs_the_worklog(tmp_path: Path) -> None:
     with pytest.raises(WorklogError, match="disabled"):
         setup_template(_cfg(tmp_path, "enabled = false\n"))
+
+
+def test_the_task_anchor_gives_the_task_an_id(tmp_path: Path) -> None:
+    """The anchor is a ((ref)): the task gets a persisted id::, once it has none."""
+    cfg = _cfg(tmp_path)
+    client = _FakeClient(blocks={TASK_UUID: "DOING [[dynamo stats/capology]] x"})
+    asyncio.run(add_journal_note(cfg, client, "a", "dynamo", AGENT, TASK_UUID, now=STAMP))
+    upserts = [a for m, a in client.calls if m == "logseq.Editor.upsertBlockProperty"]
+    assert upserts == [[TASK_UUID, "id", TASK_UUID]]
+
+    with_id = _FakeClient(blocks={TASK_UUID: f"DOING x\nid:: {TASK_UUID}"})
+    asyncio.run(add_journal_note(cfg, with_id, "a", "dynamo", AGENT, TASK_UUID, now=STAMP))
+    assert not any(m == "logseq.Editor.upsertBlockProperty" for m, _ in with_id.calls)
