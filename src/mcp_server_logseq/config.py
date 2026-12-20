@@ -16,7 +16,7 @@ import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Literal, Optional
 
 import edn_format
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -88,6 +88,9 @@ class TasksCfg(_Section):
     # Tag roots under which add_journal_tasks may add TODOs to the user's journal
     # (`_study`, `_work` → also `#_work/dynamo`). Empty: the tool refuses.
     journal_tags: list[str] = Field(default_factory=list)
+    # The App API groups personal tasks (outside the worklog namespace) by the user's
+    # own category tags: pages whose name starts with this (`_study`, `_life/health`).
+    category_prefix: str = Field(default="_", min_length=1, pattern=r"^[\w.-]+$")  # what a `#tag` is made of (normalize.py)
 
 
 class AuditLogCfg(_Section):
@@ -115,6 +118,8 @@ class WorklogCfg(_Section):
     # a registry the agents can write to is not a registry.
     agent_namespace: str = "_agents"
     agent_exclude: list[str] = Field(default_factory=list)
+    # Projects that are past work: the app lists them last and offers them for no new plans.
+    archive: list[str] = Field(default_factory=lambda: ["archive"])
 
 
 class MemoryCfg(_Section):
@@ -130,16 +135,62 @@ class MemoryCfg(_Section):
     notes: list[str] = Field(default_factory=list)
 
 
+AppTab = Literal["today", "tasks", "cards", "agents", "search"]
+ALL_TABS: tuple[str, ...] = ("today", "tasks", "cards", "agents", "search")
+
+
 class AppCfg(_Section):
-    """The App API's pairing settings, read by `kvali pair` and `kvali devices revoke`.
+    """The App API: pairing, and what the app shows.
 
     `public_url` is the server's address as the phone reaches it (the
     `tailscale serve` HTTPS name); `tailscale_tag` is the tag the phone's node
     gets from its one-time auth key, and the only tag revoke ever removes.
+    `tabs` are the app's sections that are on (the app keeps its own order).
     """
 
     public_url: str = ""
     tailscale_tag: str = Field(default="tag:kvali-app", pattern=r"^tag:[A-Za-z][A-Za-z0-9-]*$")
+    tabs: list[AppTab] = Field(default_factory=lambda: list(ALL_TABS), min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_tabs(self) -> "AppCfg":
+        if len(set(self.tabs)) != len(self.tabs):
+            raise ValueError("tabs: each section once")
+        return self
+
+
+class PlansCfg(_Section):
+    """Week plans in the App API (on when the `week_plan` query is configured).
+
+    A plan is a journal block tagged `tag`; the app titles a new one with `title`, where
+    `{d}` `{dd}` `{m}` `{mm}` `{yy}` `{yyyy}` are the plan day's parts (`{dd}`, `{mm}`
+    zero-padded), then the tag. Its groups are pages named `section_prefix…`."""
+
+    tag: str = Field(default="_week_plan", min_length=1, pattern=r"^[^\s#\[\]]+$")
+    title: str = Field(default="plan for week {d}/{mm}/{yy}", min_length=1)
+    section_prefix: str = Field(default="_", min_length=1, pattern=r"^[\w.-]+$")  # what a `#tag` is made of (normalize.py)
+
+    @model_validator(mode="after")
+    def _known_fields(self) -> "PlansCfg":
+        import string
+
+        try:
+            fields = {f for _, f, _, _ in string.Formatter().parse(self.title) if f is not None}
+        except ValueError as exc:
+            raise ValueError(f"title: {exc}") from exc
+        unknown = fields - {"d", "dd", "m", "mm", "yy", "yyyy"}
+        if unknown:
+            raise ValueError(f"title: unknown field(s) {', '.join(sorted(unknown))}")
+        if "\n" in self.title or "\r" in self.title:
+            raise ValueError("title: one line")
+        return self
+
+
+class CardsCfg(_Section):
+    """Cards in the App API. `deck_root`: the namespace the app titles decks without
+    (`byAgent/cards/math` → math); empty means `<agent_write_prefix>/cards`."""
+
+    deck_root: str = ""
 
 
 class QueryCfg(_Section):
@@ -167,6 +218,8 @@ class _RawConfig(_Section):
     worklog: Optional[WorklogCfg] = None
     app: AppCfg = Field(default_factory=AppCfg)
     memory: MemoryCfg = Field(default_factory=MemoryCfg)
+    plans: PlansCfg = Field(default_factory=PlansCfg)
+    cards: CardsCfg = Field(default_factory=CardsCfg)
     queries: dict[str, QueryCfg] = Field(default_factory=dict)
 
 
@@ -202,6 +255,8 @@ class AppConfig:
     config_dir: Optional[Path]
     app: AppCfg = field(default_factory=AppCfg)
     memory: MemoryCfg = field(default_factory=MemoryCfg)
+    plans: PlansCfg = field(default_factory=PlansCfg)
+    cards: CardsCfg = field(default_factory=CardsCfg)
 
 
 # ---------------------------------------------------------------------------
@@ -388,4 +443,6 @@ def load_config(path: Optional[Path]) -> AppConfig:
         config_dir=base_dir,
         app=raw.app,
         memory=raw.memory,
+        plans=raw.plans,
+        cards=raw.cards,
     )

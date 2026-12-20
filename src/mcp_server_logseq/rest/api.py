@@ -42,6 +42,7 @@ from .blocks import _PROP_RE, is_uuid
 from .cards import Cards
 from .devices import Device, DeviceStore, StateError, TailnetIpTaken, check_platform
 from .plans import PlanWriter, parse_groups
+from ..config import AppConfig, CardsCfg, PlansCfg, WorklogCfg
 from ..normalize import MARKERS
 from .reads import BadRequest, NotFound, Reader, _parse_day
 from .tailscale import normalize_ip
@@ -161,15 +162,40 @@ def server_timezone() -> str:
     return f"UTC{sign}{hours:02d}:{minutes:02d}"
 
 
+def app_config(cfg: AppConfig) -> dict:
+    """What the app takes from the server's config instead of its own literals (contract §2,
+    0.25): the sections that are on, the graph's names and the week plan's rules."""
+    worklog = cfg.worklog or WorklogCfg()
+    plans = getattr(cfg, "plans", PlansCfg())
+    prefix = cfg.write.agent_write_prefix
+    return {
+        "tabs": list(cfg.app.tabs),
+        "features": {
+            "plans": cfg.queries.get("week_plan") is not None,
+            "now": cfg.queries.get("now") is not None,
+            "worklog": bool(cfg.worklog and cfg.worklog.enabled),
+        },
+        "work": {"namespace": worklog.namespace, "archive": list(worklog.archive),
+                 "exclude": list(worklog.exclude)},
+        "agents": {"namespace": worklog.agent_namespace, "write_prefix": prefix},
+        "plans": {"tag": plans.tag, "section_prefix": plans.section_prefix},
+        "tasks": {"category_prefix": cfg.tasks.category_prefix},
+        "cards": {"deck_root": getattr(cfg, "cards", CardsCfg()).deck_root or f"{prefix}/cards"},
+    }
+
+
 async def meta(request: Request) -> JSONResponse:
-    return JSONResponse(
-        {
-            "api": API_VERSION,
-            "server": server_version(),
-            "timezone": server_timezone(),
-            "today": datetime.date.today().isoformat(),
-        }
-    )
+    body = {
+        "api": API_VERSION,
+        "server": server_version(),
+        "timezone": server_timezone(),
+        "today": datetime.date.today().isoformat(),
+    }
+    try:
+        body["config"] = app_config(_reader(request).config)
+    except RuntimeError:  # no config loaded (a bare test app): the app falls back to its defaults
+        pass
+    return JSONResponse(body)
 
 
 def _default_reader() -> Reader:

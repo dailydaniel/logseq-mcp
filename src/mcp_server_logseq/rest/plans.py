@@ -40,7 +40,8 @@ from ..writelock import write_lock
 from .backend import BackendError
 from .blocks import is_uuid
 from .edits import comparable
-from .reads import WEEK_PLAN_TAG, BadRequest, NotFound, Reader
+from ..config import PlansCfg
+from .reads import BadRequest, NotFound, Reader
 from .writes import Conflict, Unprocessable, Writer, _not_persisted
 
 MAX_GROUPS = 30
@@ -90,9 +91,13 @@ class _Done:
 # -- pure -----------------------------------------------------------------------
 
 
-def plan_title(day: datetime.date) -> str:
-    """`plan for week 8/12/26 #_week_plan`, as the owner titles plans."""
-    return f"plan for week {day.day}/{day.month:02d}/{day.year % 100:02d} #{WEEK_PLAN_TAG}"
+def plan_title(day: datetime.date, plans: PlansCfg = PlansCfg()) -> str:
+    """`[plans].title` for `day`, then the plan tag: `plan for week 8/12/26 #_week_plan` by default."""
+    title = plans.title.format(
+        d=day.day, dd=f"{day.day:02d}", m=day.month, mm=f"{day.month:02d}",
+        yy=f"{day.year % 100:02d}", yyyy=f"{day.year:04d}",
+    )
+    return f"{title} {section_tag(plans.tag)}"
 
 
 def section_tag(name: str) -> str:
@@ -200,7 +205,7 @@ class PlanWriter:
         self.backend = writer.backend
 
     async def create(self, plan_id: str, day: datetime.date, groups: list[Group]) -> tuple[int, dict]:
-        title = plan_title(day)
+        title = plan_title(day, getattr(self.w.config, "plans", PlansCfg()))
         async with write_lock():
             reader = self.w._reader()
             name = await reader.journal_name(day)
@@ -220,7 +225,7 @@ class PlanWriter:
                 bl = await reader.blacklist()
                 if bl.is_page_excluded(name):
                     raise NotFound()
-                other = self._plan_on(await reader.page(name))
+                other = self._plan_on(reader, await reader.page(name))
                 if other is not None:
                     raise Conflict(other, "this day already has a week plan; add to it instead")
             await self._check(reader, groups)
@@ -246,8 +251,8 @@ class PlanWriter:
             reader = self.w._reader()
             out = await reader.block(plan_id)
             root = out["block"]
-            if not Reader._tags_plan(root["refs"]["tags"], root["refs"]["pages"]):
-                raise BadRequest("not a week plan: the block has no #_week_plan tag")
+            if not reader.tags_plan(root["refs"]["tags"], root["refs"]["pages"]):
+                raise BadRequest(f"not a week plan: the block has no #{reader.plan_tag} tag")
             if root["marker"]:
                 raise BadRequest("this plan is a task line, it has no groups")
             await reader.writable_block(plan_id)  # strict: every ancestor too
@@ -261,10 +266,11 @@ class PlanWriter:
         """Everything a request touches, before anything is written."""
         bl = await reader.blacklist()
         meta = reader.meta_tags()
+        prefix = reader.section_prefix
         for g in groups:
             c = canon_page_name(g.section)
-            if not c.startswith("_") or len(c) < 2 or Reader.is_meta(c, meta):
-                raise BadRequest(f"{g.section!r} is not a plan section (a `_…` page, not a meta tag)")
+            if not c.startswith(prefix) or len(c) <= len(prefix) or Reader.is_meta(c, meta):
+                raise BadRequest(f"{g.section!r} is not a plan section (a `{prefix}…` page, not a meta tag)")
             if bl.is_page_excluded(g.section):
                 raise NotFound()
             entity = await self.backend.call("logseq.Editor.getPage", [c])
@@ -284,13 +290,13 @@ class PlanWriter:
     # -- writing ------------------------------------------------------------------
 
     @staticmethod
-    def _plan_on(page: dict) -> Optional[dict]:
+    def _plan_on(reader: Reader, page: dict) -> Optional[dict]:
         """The first block on a page tagged as a week plan (and not a task), if any."""
         def find(blocks: list[dict]) -> Optional[dict]:
             for b in blocks:
                 if b["redacted"]:
                     continue
-                if Reader._tags_plan(b["refs"]["tags"], b["refs"]["pages"]) and not b["marker"]:
+                if reader.tags_plan(b["refs"]["tags"], b["refs"]["pages"]) and not b["marker"]:
                     return b  # a task line tagged as a plan takes no groups: not in the way
                 hit = find(b["children"])
                 if hit is not None:

@@ -19,7 +19,7 @@ import unicodedata
 from typing import Optional
 
 from ..blacklist import Blacklist, canon_page_name, taint_query
-from ..config import AppConfig, WorklogCfg, _edn_dumps
+from ..config import AppConfig, PlansCfg, TasksCfg, WorklogCfg, _edn_dumps
 from ..journal import ISO_DATE_RE, journal_page
 from ..normalize import MARKERS, normalize_block
 from .. import queries as q
@@ -37,28 +37,31 @@ from .blocks import (
 )
 
 OPEN_MARKERS = ("TODO", "DOING", "NOW", "LATER", "WAITING")
-# The tag that starts a week plan (the `week_plan` query finds its latest day).
-WEEK_PLAN_TAG = "_week_plan"
+# The default tag that starts a week plan (`[plans].tag`; the `week_plan` query finds its latest day).
+WEEK_PLAN_TAG = PlansCfg().tag
 _REF_ONLY_RE = re.compile(r"^\(\(([0-9a-fA-F-]{36})\)\)$")
-# Journal days with a block tagged #_week_plan; the newest few are tried for a plan.
-_PLAN_DAYS_QUERY = (
-    f'[:find ?d :where [?t :block/name "{WEEK_PLAN_TAG}"] [?b :block/refs ?t] '
-    "[?b :block/page ?p] [?p :block/journal-day ?d]]"
-)
 _PLAN_DAYS_TRIED = 4
-# Pages a plan may group tasks by: every page named `_…` (meta namespaces left out later).
-_SECTION_PAGES_QUERY = (
-    '[:find ?name :where [?p :block/name ?n] [(clojure.string/starts-with? ?n "_")] '
-    "[?p :block/original-name ?name]]"
-)
-# How plans have used them: each plan's direct children (groups, as a rule), with their
-# text — the sections are read from it, not from `:block/refs`, where Logseq also puts a
-# tag's namespace parents (`#_work/dynamo` refs `_work` too).
-_SECTION_USE_QUERY = (
-    f'[:find ?gu ?gc ?d ?pn :where [?wp :block/name "{WEEK_PLAN_TAG}"] [?plan :block/refs ?wp] '
-    "[?g :block/parent ?plan] [?g :block/uuid ?gu] [?g :block/content ?gc] "
-    "[?plan :block/page ?p] [?p :block/journal-day ?d] [?p :block/name ?pn]]"
-)
+
+
+def _plan_days_query(tag: str) -> str:
+    """Journal days with a block tagged with the plan tag; the newest few are tried for a plan."""
+    return (f"[:find ?d :where [?t :block/name {_edn_dumps(tag)}] [?b :block/refs ?t] "
+            "[?b :block/page ?p] [?p :block/journal-day ?d]]")
+
+
+def _section_pages_query(prefix: str) -> str:
+    """Pages a plan may group tasks by: every page named `<prefix>…` (meta namespaces left out later)."""
+    return (f"[:find ?name :where [?p :block/name ?n] [(clojure.string/starts-with? ?n {_edn_dumps(prefix)})] "
+            "[?p :block/original-name ?name]]")
+
+
+def _section_use_query(tag: str) -> str:
+    """How plans have used them: each plan's direct children (groups, as a rule), with their
+    text — the sections are read from it, not from `:block/refs`, where Logseq also puts a
+    tag's namespace parents (`#_work/dynamo` refs `_work` too)."""
+    return (f"[:find ?gu ?gc ?d ?pn :where [?wp :block/name {_edn_dumps(tag)}] [?plan :block/refs ?wp] "
+            "[?g :block/parent ?plan] [?g :block/uuid ?gu] [?g :block/content ?gc] "
+            "[?plan :block/page ?p] [?p :block/journal-day ?d] [?p :block/name ?pn]]")
 SEARCH_LIMIT = 50
 SEARCH_LIMIT_MAX = 200
 QUERY_MAX = 200
@@ -521,7 +524,7 @@ class Reader:
             task["project"] = projects[0] if projects else None
             # Outside work: the owner's own `_<category>` tags (`#_study`, `#_life/health`
             # → study, life), meta tags (worklog, agents, week plan) left out.
-            task["category"] = None if task["area"] == "work" else self._category(names, meta)
+            task["category"] = None if task["area"] == "work" else self._category(names, meta, self.category_prefix)
             tasks.append(task)
 
         rank = {"A": 0, "B": 1, "C": 2}
@@ -533,22 +536,38 @@ class Reader:
         ))
         return {"tasks": tasks, "resolved": await self.resolved(tasks)}
 
+    @property
+    def plan_tag(self) -> str:
+        """The week plan tag, canonical (`[plans].tag`, `_week_plan` by default)."""
+        return canon_page_name(getattr(self.config, "plans", PlansCfg()).tag)
+
+    @property
+    def section_prefix(self) -> str:
+        """What a plan section's page name starts with (`[plans].section_prefix`, `_`)."""
+        return canon_page_name(getattr(self.config, "plans", PlansCfg()).section_prefix)
+
+    @property
+    def category_prefix(self) -> str:
+        """What a personal category tag starts with (`[tasks].category_prefix`, `_`)."""
+        return canon_page_name(getattr(self.config, "tasks", TasksCfg()).category_prefix)
+
     def meta_tags(self) -> set[str]:
         """Tags that structure the graph rather than name a topic: the agents'
         registry, the worklog root tag and the week plan tag (canonical names)."""
         worklog = self.config.worklog or WorklogCfg()
-        return {canon_page_name(worklog.agent_namespace), WEEK_PLAN_TAG,
+        return {canon_page_name(worklog.agent_namespace), self.plan_tag,
                 canon_page_name(worklog.root_block.lstrip("#").strip("[]"))}
 
     @staticmethod
-    def _category(names: set[str], meta: set[str]) -> Optional[str]:
-        """`<name>` of the alphabetically first `_<name>[/…]` path ref (a tag on the task,
-        an ancestor or its page) outside the meta namespaces."""
+    def _category(names: set[str], meta: set[str], prefix: str = "_") -> Optional[str]:
+        """`<name>` of the alphabetically first `<prefix><name>[/…]` path ref (a tag on the
+        task, an ancestor or its page) outside the meta namespaces."""
         cands = sorted(
             n for n in names
-            if n.startswith("_") and len(n) > 1 and not any(n == m or n.startswith(m + "/") for m in meta)
+            if n.startswith(prefix) and len(n) > len(prefix)
+            and not any(n == m or n.startswith(m + "/") for m in meta)
         )
-        return cands[0][1:].split("/")[0] if cands else None
+        return cands[0][len(prefix):].split("/")[0] if cands else None
 
     @staticmethod
     def _markers(value: Optional[str]) -> list[str]:
@@ -602,7 +621,7 @@ class Reader:
         """
         if self.config.queries.get("week_plan") is None:
             return []
-        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_PLAN_DAYS_QUERY]))
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_plan_days_query(self.plan_tag)]))
         days = sorted({r[0] for r in rows if isinstance(r, list) and r and isinstance(r[0], int)}, reverse=True)
         for jd in days[:_PLAN_DAYS_TRIED]:
             try:
@@ -631,17 +650,18 @@ class Reader:
         bl = await self.blacklist()
         meta = self.meta_tags()
         names: dict[str, str] = {}
-        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_SECTION_PAGES_QUERY]))
+        prefix = self.section_prefix
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_section_pages_query(prefix)]))
         for row in rows:
             name = row[0] if isinstance(row, list) and row else None
             if not isinstance(name, str) or not name.strip():
                 continue
             c = canon_page_name(name)
-            if len(c) < 2 or not c.startswith("_") or self.is_meta(c, meta) or bl.is_page_excluded(name):
+            if len(c) <= len(prefix) or not c.startswith(prefix) or self.is_meta(c, meta) or bl.is_page_excluded(name):
                 continue
             names.setdefault(c, name)
         used: dict[str, list[int]] = {}
-        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_SECTION_USE_QUERY]))
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_section_use_query(self.plan_tag)]))
         for row in rows:
             if not (isinstance(row, list) and len(row) >= 4 and isinstance(row[1], str)
                     and isinstance(row[2], int) and isinstance(row[3], str)):
@@ -687,7 +707,7 @@ class Reader:
             for b in blocks:
                 if b["redacted"]:
                     continue
-                if self._tags_plan(b["refs"]["tags"], b["refs"]["pages"]):
+                if self.tags_plan(b["refs"]["tags"], b["refs"]["pages"]):
                     roots.append(b)
                 else:
                     find(b["children"])
@@ -732,9 +752,9 @@ class Reader:
                               "journal_day": page["journal_day"], "items": loose, "groups": groups})
         return plans
 
-    @staticmethod
-    def _tags_plan(tags, pages) -> bool:
-        return any(canon_page_name(n) == WEEK_PLAN_TAG for n in list(tags or []) + list(pages or []))
+    def tags_plan(self, tags, pages) -> bool:
+        tag = self.plan_tag
+        return any(canon_page_name(n) == tag for n in list(tags or []) + list(pages or []))
 
     @staticmethod
     def _descendants(blocks: list[dict]):
