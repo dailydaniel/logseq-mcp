@@ -140,6 +140,19 @@ def test_past_the_cap_the_oldest_overdue_go_first(tmp_path) -> None:
     assert sum(t.startswith("written") for t in soon) == 15
 
 
+def test_a_task_added_to_the_journal_shows_up_in_soon(tmp_path) -> None:
+    # The app's "add a task" in the default plan: POST /journal with `TODO [#A] …`.
+    g = FakeLogseq()
+    g.page("Jan 10th, 2026", journal_day=20260110)
+    api = make_api(tmp_path, g, load_config(None))
+    r = api.post("/app/v1/journal", json={"client_id": "11111111-2222-4333-8444-555555555555",
+                                          "date": TODAY, "time": "09:30", "text": "TODO [#A] call the plumber"})
+    assert r.status_code == 201, r.text
+    assert r.json()["block"]["content"].startswith("TODO [#A] call the plumber\n")  # a task line gets no time
+    soon = api.get("/app/v1/today", params={"date": TODAY}).json()["soon"]
+    assert [(t["text"], t["priority"]) for t in soon] == [("call the plumber", "A")]
+
+
 def test_soon_days_is_checked_at_load(tmp_path) -> None:
     from mcp_server_logseq.config import ConfigError
     for bad in ("0", "61", '"x"'):
