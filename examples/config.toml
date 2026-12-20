@@ -23,6 +23,9 @@ allow_status_change = false
 # under an existing block tagged with one of these roots (or a block below it);
 # "_work" also covers #_work/dynamo, never #_work/archive/... Empty = off.
 journal_tags = []                  # e.g. ["_study", "_work"]
+# The App API groups personal tasks (outside the worklog namespace) by the tags
+# that start with this: #_study, #_life/health → study, life.
+# category_prefix = "_"
 
 [audit_log]
 enabled = false
@@ -52,12 +55,29 @@ exclude = ["archive"]
 # agents could write to would let them register themselves.
 agent_namespace = "_agents"
 agent_exclude = []
+# Past projects: the app lists them last, and add_journal_tasks adds nothing under
+# them (#_work/archive/...).
+# archive = ["archive"]
 
 # App API pairing (`kvali pair`, `kvali devices revoke`). The OAuth client for
 # Tailscale comes from KVALI_TS_CLIENT_ID / KVALI_TS_CLIENT_SECRET, never from here.
 # [app]
 # public_url = "https://server.example.ts.net"   # the tailscale serve address
 # tailscale_tag = "tag:kvali-app"                # the phone's node tag (default)
+# tabs = ["today", "tasks", "cards", "agents", "search"]   # the app's sections that are on
+
+# Week plans in the app (on when [queries.week_plan] is set): a journal block
+# tagged `tag`; a new one is titled `title` ({d} {dd} {m} {mm} {yy} {yyyy}) then
+# #tag; its groups are pages whose name starts with section_prefix. Keep `tag` the
+# same as the tag your [queries.week_plan] looks for.
+# [plans]
+# tag = "_week_plan"
+# title = "plan for week {d}/{mm}/{yy}"
+# section_prefix = "_"
+
+# Cards in the app: decks under this namespace are titled without it.
+# [cards]
+# deck_root = "byAgent/cards"     # default: <agent_write_prefix>/cards
 
 # --- custom queries ---
 

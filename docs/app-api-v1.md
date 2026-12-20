@@ -3,7 +3,7 @@
 **Status: design contract, implemented** (steps 2–5 of §7: the listener,
 device tokens, `kvali devices`, `kvali pair`, `POST /pair`, `GET /meta`, the
 read endpoints, the owner's writes, flashcards, week plans, the agents
-overview and new agents; server 0.22.0). It
+overview and new agents, the app's config; server 0.25.0). It
 describes the REST layer next to the MCP endpoint so a native phone app
 (Kvali) can read and edit the graph. Implementation lands in small steps, each
 in its own PR; this file changes with them.
@@ -258,7 +258,7 @@ refs are left out; the app shows a placeholder for them.
 
 | Call | Does |
 | --- | --- |
-| `GET /app/v1/meta` | `{api: 1, server: "<version>", timezone, today}` |
+| `GET /app/v1/meta` | `{api: 1, server: "<version>", timezone, today, config}` — `config` (0.25) below |
 | `POST /app/v1/pair` | no token. `{code, platform?, tailnet_ip?}` (≤ 1 KiB) → 201 `{token, device: {id, name, role, platform}}`; 400 `tailnet_ip_taken`, 410, 429 (§2) |
 
 ### Read
@@ -319,6 +319,30 @@ on the desktop meanwhile), the block stays written and the answer is 404, as a
 read would be.
 
 No deletes in v1.
+
+`config` (0.25) is what the app takes from the server's config file instead of
+its own literals, so one app fits graphs organised differently. Every value
+defaults to what the server did before 0.25; an older server sends none, and the
+app then uses the same defaults.
+
+```
+{ tabs: ["today", "tasks", "cards", "agents", "search"],  // [app].tabs: the sections that are on
+  features: { plans: bool,    // the `week_plan` query is configured: /today has plans, /plans works
+              now: bool,      // the `now` query is configured
+              worklog: bool },// [worklog].enabled
+  work:   { namespace: "_work", archive: ["archive"], exclude: [] },  // [worklog]
+  agents: { namespace: "_agents", write_prefix: "byAgent" },          // [worklog], [write]
+  plans:  { tag: "_week_plan", section_prefix: "_" },                 // [plans]
+  tasks:  { category_prefix: "_" },                                   // [tasks]
+  cards:  { deck_root: "byAgent/cards" } }                            // [cards], or <write_prefix>/cards
+```
+
+The plan tag, the title of a new plan (`[plans].title`, `plan for week {d}/{mm}/{yy}`
+by default, then `#<tag>`) and the section prefix are the server's own rules too:
+`/today`, `/plans/sections` and the plan writes follow them. Personal tasks'
+`category` follows `[tasks].category_prefix`. Prefixes are made of what a `#tag`
+is made of (letters, digits, `_`, `.`, `-`); the config is refused at start
+otherwise.
 
 ### Week plans (0.20)
 

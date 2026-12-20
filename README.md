@@ -134,11 +134,13 @@ full annotated example.
 | `[write]` | `agent_write_prefix` (default `byAgent`), `allow_agents_write_any` |
 | `[search]` | `files_path` — graph folder; set it to use the ripgrep backend |
 | `[blacklist]` | `pages` — pages (and subpages) to hide and redact everywhere |
-| `[tasks]` | `allow_status_change` — gate for `set_task_status`; `journal_tags` — tag roots `add_journal_tasks` may add tasks under (e.g. `["_study", "_work"]`; empty = off) |
+| `[tasks]` | `allow_status_change` — gate for `set_task_status`; `journal_tags` — tag roots `add_journal_tasks` may add tasks under (e.g. `["_study", "_work"]`; empty = off); `category_prefix` (default `_`) — the App API groups personal tasks by tags starting with it |
 | `[audit_log]` | `enabled` — log writes to today's journal |
-| `[worklog]` | `enabled`, `namespace`, `root_block`, `exclude`, `agent_namespace`, `agent_exclude` — the worklog channel |
+| `[worklog]` | `enabled`, `namespace`, `root_block`, `exclude`, `agent_namespace`, `agent_exclude` — the worklog channel; `archive` (default `["archive"]`) — past projects: the app lists them last, `add_journal_tasks` adds nothing under them |
 | `[memory]` | `max_pins` (default 10), `context_chars` (default 6000), `shared_page`, `notes` — agent memory, see [docs/memory.md](docs/memory.md) |
-| `[app]` | `public_url`, `tailscale_tag` (default `tag:kvali-app`) — for `kvali pair` (App API) |
+| `[app]` | `public_url`, `tailscale_tag` (default `tag:kvali-app`) — for `kvali pair`; `tabs` — the app's sections that are on (default all: `today`, `tasks`, `cards`, `agents`, `search`) |
+| `[plans]` | week plans in the App API: `tag` (default `_week_plan`), `title` (default `plan for week {d}/{mm}/{yy}`; fields `{d}` `{dd}` `{m}` `{mm}` `{yy}` `{yyyy}`), `section_prefix` (default `_`) — on when the `week_plan` query is configured |
+| `[cards]` | `deck_root` — the namespace the app titles decks without (default `<agent_write_prefix>/cards`) |
 | `[queries.<name>]` | a named query: `file`/inline `query`, `register_as_tool`, … |
 
 Secrets and the API URL stay in the environment, never in this file.

@@ -12,7 +12,8 @@ The server cannot see that approval, so it enforces the shape instead:
   * **journals only** — `parent` must sit on a journal page;
   * **configured subtrees only** — `parent`, or a block above it, must carry a tag
     at or under one of `[tasks].journal_tags` (`_study`, or `_work` for
-    `#_work/dynamo`); a subtree tagged `…/archive/…` is refused. Logseq also puts
+    `#_work/dynamo`); a subtree tagged `…/archive/…` is refused (the segments are
+    `[worklog].archive`, `archive` by default). Logseq also puts
     the namespace parents of a tag into `:block/path-refs` (a block under
     `#_work/archive/frisbee` carries `_work` too), which is why archive is refused
     explicitly instead of simply failing to match;
@@ -47,6 +48,7 @@ class JournalTaskError(Exception):
 
 MAX_TASKS = 50
 OPEN_MARKERS = ("TODO", "DOING", "NOW", "LATER", "WAITING", "WAIT", "IN-PROGRESS", "STARTED")
+# The default archive segment; `[worklog].archive` names them when configured (0.25).
 ARCHIVE_SEGMENT = "archive"
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
@@ -104,17 +106,20 @@ def render_task(item: Any) -> tuple[str, str]:
     return title, " ".join(parts)
 
 
-def match_roots(ref_names: list[str], roots: list[str]) -> list[str]:
+def match_roots(ref_names: list[str], roots: list[str],
+                archive: tuple[str, ...] | list[str] = (ARCHIVE_SEGMENT,)) -> list[str]:
     """Pure: the configured tag roots `parent` sits under, given its path-ref names.
 
-    Raises when it sits under none, or under an archived tag of a root."""
+    Raises when it sits under none, or under an archived tag of a root (a path segment
+    below the root named in `archive`)."""
     names = [canon_page_name(n) for n in ref_names if isinstance(n, str)]
+    segments = {canon_page_name(a) for a in archive if isinstance(a, str) and a.strip()}
     hit: list[str] = []
     for root in roots:
         under = [n for n in names if n == root or n.startswith(root + "/")]
         if not under:
             continue
-        archived = [n for n in under if ARCHIVE_SEGMENT in n[len(root):].split("/")]
+        archived = [n for n in under if segments.intersection(n[len(root):].split("/"))]
         if archived:
             raise JournalTaskError(
                 f"parent is under an archived tag (#{archived[0]}) — tasks are not "
@@ -203,7 +208,8 @@ async def add_journal_tasks(
         "[?b :block/path-refs ?r] [?r :block/name ?n]]"
     )
     ref_rows = await client.call("logseq.DB.datascriptQuery", [refs_q]) or []
-    hit = match_roots([r[0] for r in ref_rows if isinstance(r, list) and r], roots)
+    archive = config.worklog.archive if config.worklog else [ARCHIVE_SEGMENT]
+    hit = match_roots([r[0] for r in ref_rows if isinstance(r, list) and r], roots, archive)
 
     existing = await _open_tasks_under(client, hit)
     to_add: list[tuple[str, str]] = []

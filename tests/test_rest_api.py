@@ -35,7 +35,16 @@ def test_meta_answers_a_paired_device(client, store) -> None:
     assert body["api"] == 1
     assert body["server"] and body["timezone"]
     assert body["today"] == datetime.date.today().isoformat()
-    assert set(body) == {"api", "server", "timezone", "today"}
+    assert set(body) == {"api", "server", "timezone", "today", "config"}
+    # 0.25: what the app takes from the config — the defaults when nothing is configured.
+    cfg = body["config"]
+    assert cfg["tabs"] == ["today", "tasks", "cards", "agents", "search"]
+    assert cfg["work"] == {"namespace": "_work", "archive": ["archive"], "exclude": []}
+    assert cfg["agents"] == {"namespace": "_agents", "write_prefix": "byAgent"}
+    assert cfg["plans"] == {"tag": "_week_plan", "section_prefix": "_"}
+    assert cfg["tasks"] == {"category_prefix": "_"}
+    assert cfg["cards"] == {"deck_root": "byAgent/cards"}
+    assert set(cfg["features"]) == {"plans", "now", "worklog"}
 
 
 def test_the_bearer_scheme_is_case_insensitive(client, store) -> None:
