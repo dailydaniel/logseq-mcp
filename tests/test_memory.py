@@ -404,3 +404,35 @@ def test_the_hook_picks_the_agent_by_folder(tmp_path) -> None:
     assert hook(spaced, "compact").stdout.strip() == "http://h:8000/context/claude/spaced?event=compact"
     out = hook(tmp_path)
     assert out.stdout == "" and out.returncode == 0
+
+
+# --- the shared page reaches every agent without a pin (0.26) ------------
+
+
+def _with_shared(graph, monkeypatch):
+    monkeypatch.setattr(server.app_config.memory, "shared_page", "byAgent/shared")
+    graph.page("byAgent/shared", "Notes for every agent: answer in Russian.", "details")
+
+
+def test_the_shared_page_comes_first_without_a_pin(graph, monkeypatch) -> None:
+    _with_shared(graph, monkeypatch)
+    text = run(mem.context(server.app_config, graph, "claude/beta", Blacklist([])))
+    assert "- [[byAgent/shared]]: Notes for every agent: answer in Russian." in text
+    assert "Nothing is pinned for you yet" in text and "details" not in text
+
+
+def test_a_pinned_shared_page_shows_once_and_first(graph, monkeypatch) -> None:
+    _with_shared(graph, monkeypatch)
+    graph.page("byAgent/topic", "a topic")
+    graph.pages["_agents/claude/alpha"]["blocks"].append(graph._block("[[byAgent/topic]]"))
+    graph.pages["_agents/claude/alpha"]["blocks"].append(graph._block("[[byAgent/shared]]"))
+    text = run(mem.context(server.app_config, graph, "claude/alpha", Blacklist([])))
+    assert text.count("[[byAgent/shared]]") == 1
+    assert text.index("[[byAgent/shared]]") < text.index("[[byAgent/topic]]")
+    assert "Nothing is pinned" not in text
+
+
+def test_a_hidden_or_missing_shared_page_is_left_out(graph, monkeypatch) -> None:
+    monkeypatch.setattr(server.app_config.memory, "shared_page", "byAgent/nowhere")
+    text = run(mem.context(server.app_config, graph, "claude/beta", Blacklist([])))
+    assert "nowhere" not in text and "Nothing is pinned" in text

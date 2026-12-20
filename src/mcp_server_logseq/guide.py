@@ -136,7 +136,8 @@ MEMORY = """\
   page's title and first block, plus the names of its direct subpages. You may
   hold a limited number of pins (the error lists them); `pin=false` drops one.
   Links the user put on your agent page count as pins too, and only the user
-  removes those.
+  removes those. The shared notes page, if the server has one, comes to every
+  agent without a pin.
 """
 
 QUERIES = """\

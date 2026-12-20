@@ -50,7 +50,8 @@ Two channels, both from the server:
    `[memory].shared_page` names a page of notes for all agents (added to only after
    the user says yes).
 2. **`GET /context/<runtime>/<name>?event=start|compact|precompact`** on the MCP
-   port, behind the same bearer token: who the agent is, then every pinned page as
+   port, behind the same bearer token: who the agent is, then the shared page
+   (`[memory].shared_page`, for every agent, no pin needed) and every pinned page as
    `[[title]]: first block`, with the names of its direct subpages, within
    `[memory].context_chars` (default 6000). `compact` adds "save the decisions the
    summary holds"; `precompact` returns an instruction for the compaction summary.
