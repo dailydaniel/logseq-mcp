@@ -17,8 +17,8 @@ This server (**dailydaniel/logseq-mcp**, file/Markdown "OG" Logseq) gives scoped
 access to a Logseq graph: **read broadly, write only inside `{prefix}/`.**
 More on a topic: `get_logseq_guide(topic=...)` — `memory` (topic pages, signing,
 pins), `queries` (Datalog facts, find_tasks), `tasks` (agent tasks, tasks in the
-user's journal), `worklog`, `setup` (a section for CLAUDE.md / AGENTS.md — only
-when the user asks for it).
+user's journal), `worklog`, `setup` (set this agent up: a worklog section for
+CLAUDE.md / AGENTS.md and the memory hook — only when the user asks for it).
 
 ## Tools
 - `search(query, regex?, case_sensitive?, exclude_journals?, limit?)` — full-text

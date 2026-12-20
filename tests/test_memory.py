@@ -349,3 +349,27 @@ def test_without_a_registry_signing_is_ignored_and_pins_are_refused(graph, monke
     assert "note" not in res and "agent" not in graph.pages["byagent/n"]["blocks"][-1]["properties"]
     with pytest.raises(ValueError, match="registry"):
         run(server.write_note("n", agent="claude/alpha", pin=True))
+
+
+# --- setup topic (0.26): the hook install travels with the server ---------
+
+
+def test_the_setup_topic_carries_the_memory_hook(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(server, "app_config", _cfg(tmp_path))
+    res = run(server.get_logseq_guide("setup"))
+    assert "## Logseq worklog" in res["template"] and "memory.how_to" in res["how_to"]
+    mem_part = res["memory"]
+    assert mem_part["hook_script"].startswith("#!/bin/sh") and "/context/$agent?event=$event" in mem_part["hook_script"]
+    how = mem_part["how_to"]
+    for needle in ("~/.config/logseq-memory/agents", "only after their yes", "Never print it",
+                   '"PreCompact"', "[[hooks.SessionStart]]", "Logseq memory — you are"):
+        assert needle in how, needle
+
+
+def test_the_packaged_hook_is_valid_sh() -> None:
+    import shutil
+    import subprocess
+
+    script = mem.setup()["hook_script"]
+    sh = shutil.which("sh")
+    assert sh and subprocess.run([sh, "-n"], input=script.encode(), check=False).returncode == 0

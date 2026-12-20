@@ -399,10 +399,12 @@ recorded — the journal — in the same shape a human keeps by hand:
 - **add_journal_note** — append `HH:MM #<agent> <text>` to today's journal under a
   project (`text`, `work`, `agent`, `task?`), nested under a `((ref))` when a task
   is given.
-- **get_logseq_guide(topic="setup")** — the worklog section for an agent's
-  instructions file (CLAUDE.md, AGENTS.md): which task to log under, when to move
-  its status, what an entry looks like. Fetched only when the user asks to set that
-  up — "add the worklog to CLAUDE.md" in any session is enough. The template is
+- **get_logseq_guide(topic="setup")** — sets an agent up: the worklog section for
+  its instructions file (CLAUDE.md, AGENTS.md: which task to log under, when to move
+  its status, what an entry looks like), and the memory hook (`memory`: the steps
+  and the hook script; per agent one line, per machine and harness only what is
+  missing, a harness change only after the user's yes). Fetched only when the user
+  asks — "set yourself up for Logseq" in any session is enough. The template is
   [`worklog_setup.md`](src/mcp_server_logseq/worklog_setup.md).
 
 The signature sits **inline on the note**, not as a grouping level: several agents

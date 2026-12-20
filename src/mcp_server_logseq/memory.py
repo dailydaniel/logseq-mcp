@@ -23,6 +23,7 @@ and the session-start context lists each pinned page with its first block.
 from __future__ import annotations
 
 import re
+from importlib import resources
 from typing import Any, Optional
 
 from . import worklog as wl
@@ -284,6 +285,22 @@ async def context(
         used += len(entry) + 1
         shown += 1
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Setup: how an agent installs the session-start hook (guide topic `setup`)
+# ---------------------------------------------------------------------------
+
+
+def setup() -> dict:
+    """The memory part of `get_logseq_guide(topic="setup")`: the steps, and the
+    hook script itself (package data, the one copy there is), so an agent in any
+    harness can install it without fetching anything."""
+    pkg = resources.files(__package__)
+    return {
+        "how_to": pkg.joinpath("memory_setup.md").read_text(encoding="utf-8"),
+        "hook_script": pkg.joinpath("memory-hook").read_text(encoding="utf-8"),
+    }
 
 
 # ---------------------------------------------------------------------------

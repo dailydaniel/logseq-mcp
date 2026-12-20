@@ -414,10 +414,10 @@ async def get_logseq_guide(
     """Return the authoritative guide for querying and writing this Logseq graph.
 
     Read the core once before using the other tools; it names the other topics.
-    `setup` returns a section for an instructions file (CLAUDE.md, AGENTS.md) —
-    fetch it only when the user asks to set that up."""
+    `setup` sets this agent up (a worklog section for CLAUDE.md / AGENTS.md and
+    the memory hook) — fetch it only when the user asks for that."""
     if topic == "setup":
-        return {"topic": "setup", **wl.setup_template(_cfg())}
+        return {"topic": "setup", **wl.setup_template(_cfg()), "memory": mem.setup()}
     part = None if topic in (None, "", "core") else topic
     text = render_guide(_cfg().write.agent_write_prefix, part)
     return {"topic": part or "core", "guide": text,

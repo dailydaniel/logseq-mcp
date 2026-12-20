@@ -64,8 +64,9 @@ asks which task the work belongs to.
 
 ## The hook
 
-[`examples/hooks/memory-hook`](../examples/hooks/memory-hook) is one POSIX script
-for every harness: `memory-hook start|compact|precompact` prints the context and
+[`memory-hook`](../src/mcp_server_logseq/memory-hook) is one POSIX script for
+every harness, served whole by `get_logseq_guide(topic="setup")` together with the
+install steps — so a session told "set yourself up" installs it, in any harness: `memory-hook start|compact|precompact` prints the context and
 never fails the session (2 s timeout, nothing printed on any error). It finds the
 agent in `$LOGSEQ_AGENT`, else by the working directory in
 `~/.config/logseq-memory/agents` (`<dir> <runtime>/<name>` per line, longest

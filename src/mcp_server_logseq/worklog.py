@@ -425,7 +425,9 @@ as a section of it, keeping what is already there, with every <placeholder> fill
 - Read the agent page: step 1 of the template relies on its `tags` naming the
   project page. If they don't, ask the user to add it.
 
-Show the user the filled section before writing it."""
+Show the user the filled section before writing it. Then set up the memory hook:
+the steps in `memory.how_to` (per agent: one line; per machine: only what is
+missing, and a harness change only after the user's yes)."""
 
 
 def setup_template(config: AppConfig) -> dict:
