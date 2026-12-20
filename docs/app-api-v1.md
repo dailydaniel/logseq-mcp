@@ -1,9 +1,9 @@
 # App API v1 (REST for the Kvali iOS app)
 
-**Status: design contract, partly implemented** (steps 2–4 of §7, pairing
-and cards from step 5: the listener, device tokens, `kvali devices`,
-`kvali pair`, `POST /pair`, `GET /meta`, the read endpoints, the owner's writes
-flashcards and week plans; server 0.20.0; the agents overview is not built yet). It
+**Status: design contract, implemented** (steps 2–5 of §7: the listener,
+device tokens, `kvali devices`, `kvali pair`, `POST /pair`, `GET /meta`, the
+read endpoints, the owner's writes, flashcards, week plans and the agents
+overview; server 0.21.0). It
 describes the REST layer next to the MCP endpoint so a native phone app
 (Kvali) can read and edit the graph. Implementation lands in small steps, each
 in its own PR; this file changes with them.
@@ -365,25 +365,43 @@ Item  = { id: uuid, ref: uuid }                                   // a line `((r
   persisted `id::`, as after any write.
 - The answer is the plan as `/today` reads it (`plans`), from a fresh read.
 
-### Agents
+### Agents (0.21)
+
+Read-only: what each agent is and what it wrote. Nothing here manages agents.
 
 | Call | Does |
 | --- | --- |
-| `GET /app/v1/agents` | `{agents: [{id: "<runtime>/<name>", status, projects, last_note: {date, time, text}\|null, rhythm_minutes, health, lag_minutes, session_url}]}` |
-| `GET /app/v1/agents/{runtime}/{name}?days=7` | `{agent, notes: [{date, time, work, task?, text}]}` |
+| `GET /app/v1/agents` | `{agents: [Agent], resolved}` — every registered agent, the latest writer first, agents with no line last (then by id). `resolved` covers the `((refs))` in the last notes |
+| `GET /app/v1/agents/{runtime}/{name}?days=7` | `{agent: Agent, notes: [Note], resolved}` — one agent and its lines of the last `days` days (1–31, default 7; today counts as one), newest first. 404 for an unknown or hidden agent; the id is matched case-insensitively |
 
-- Registry: the agent pages, as `list_agents` reads them.
-- Work lines: journal blocks tagged with the agent's page (written by
-  `add_journal_note`).
-- **Rhythm is computed, never configured:** the median gap between an agent's
-  consecutive work lines over the last 14 days; fewer than 5 lines in 14 days
-  → `null`.
-- `health`: `ok` — less than 1.5 × rhythm since the last line; `late` — less
-  than 3 ×; `silent` — more; `unknown` — no rhythm. Display only; there are no
-  push notifications in v1.
-- `session_url`: a link that opens the agent's session. It will be written by
-  the tool that launches agent sessions (a `session::` property on the agent
-  page); format to be decided. `null` until then — the app hides the button.
+`Agent` = `{id: "<runtime>/<name>", status, projects: [slug], last_note:
+{uuid, date, time, work, text}|null, rhythm_minutes, notes_7d}`.
+`Note` = `{uuid, date, time, work, task: {uuid, text}|null, text}`.
+
+- **Registry:** the agent pages, as `list_agents` reads them — exactly
+  `<runtime>/<name>` below `[worklog].agent_namespace` (default `_agents`),
+  with a file, minus `agent_exclude`. A blacklisted agent page is no agent.
+  `status` is the page's `status::` (`null` if empty); `projects` are the
+  worklog projects its `tags::` name (`_work/acme` → `acme`), then the other
+  projects it logged to in the days read, newest first.
+- **Lines:** journal blocks signed the way `add_journal_note` writes them —
+  `HH:MM #_agents/<runtime>/<name> text` (or `#[[…]]`), under the project group
+  `#_work/<slug>` and, for a task, a `((task))` anchor. A line written by hand
+  in that shape counts the same; a block that only mentions an agent does not.
+  `text` is the line without the time and the signature; `work` is the slug of
+  the enclosing project group (`null` outside one); `task` is the anchor's
+  task, `null` when the anchor's block is hidden or gone. Hidden lines
+  (blacklisted page, tainted block) are left out.
+- `last_note` is the newest line: from the last 14 days, else from the newest
+  day with a timed line referencing the agent (an agent quiet for weeks still
+  shows its last word).
+- **Rhythm is computed, never configured:** the median gap, in minutes,
+  between the agent's consecutive lines over the last 14 days (today
+  included); fewer than 5 lines → `null`. `notes_7d` counts the lines of the
+  last 7 days.
+- Days are journal days in the server's zone, like `today`.
+- Not here (dropped 2026-12-20): a health verdict and a link that opens the
+  agent's session.
 
 ### Cards
 
@@ -535,4 +553,4 @@ Each step is its own PR with tests:
    SQLite, `kvali devices`.
 3. Read endpoints.
 4. Writes: lock, read-back, blacklist on writes, idempotency.
-5. `kvali pair` and `POST /pair` (done), cards (done), agents overview.
+5. `kvali pair` and `POST /pair` (done), cards (done), agents overview (done).

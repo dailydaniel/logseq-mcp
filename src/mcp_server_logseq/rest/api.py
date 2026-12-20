@@ -36,6 +36,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
 from . import srs
+from .agents import Agents
 from .backend import Backend, BackendError
 from .blocks import _PROP_RE, is_uuid
 from .cards import Cards
@@ -213,6 +214,17 @@ async def tasks(request: Request) -> JSONResponse:
 
 async def plan_sections(request: Request) -> JSONResponse:
     return JSONResponse(await _reader(request).plan_sections())
+
+
+async def agents(request: Request) -> JSONResponse:
+    return JSONResponse(await Agents(_reader(request)).overview())
+
+
+async def agent(request: Request) -> JSONResponse:
+    p = request.path_params
+    return JSONResponse(
+        await Agents(_reader(request)).agent(p["runtime"], p["name"], request.query_params.get("days"))
+    )
 
 
 # -- pairing ------------------------------------------------------------------
@@ -662,6 +674,8 @@ def build_app(
             Route(f"{PREFIX}/plans/sections", plan_sections, methods=["GET"]),
             Route(f"{PREFIX}/plans", post_plan, methods=["POST"]),
             Route(f"{PREFIX}/plans/{{uuid}}/groups", post_plan_groups, methods=["POST"]),
+            Route(f"{PREFIX}/agents", agents, methods=["GET"]),
+            Route(f"{PREFIX}/agents/{{runtime}}/{{name}}", agent, methods=["GET"]),
             Route(f"{PREFIX}/cards/decks", card_decks, methods=["GET"]),
             Route(f"{PREFIX}/cards/due", cards_due, methods=["GET"]),
             Route(f"{PREFIX}/cards/{{uuid}}/review", review_card, methods=["POST"]),

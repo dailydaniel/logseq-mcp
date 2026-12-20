@@ -1,0 +1,235 @@
+"""Agents overview in the App API (0.21): the registry and what each agent wrote."""
+
+from __future__ import annotations
+
+import datetime
+
+import pytest
+from starlette.testclient import TestClient
+
+from mcp_server_logseq.config import WorklogCfg, load_config
+from mcp_server_logseq.rest import DeviceStore, build_app
+from mcp_server_logseq.rest.agents import Agents
+from mcp_server_logseq.rest.backend import Backend
+from mcp_server_logseq.rest.reads import Reader
+
+from rest_fake import sample_graph, uid
+
+# Midday UTC: the same calendar day in (almost) every zone the tests may run in.
+NOW = datetime.datetime(2026, 1, 15, 12, 0, tzinfo=datetime.timezone.utc)
+
+
+def day(n: int) -> int:
+    """The journal day `n` days before NOW's day, as Logseq's int."""
+    return int((datetime.date(2026, 1, 15) - datetime.timedelta(days=n)).strftime("%Y%m%d"))
+
+
+def iso(n: int) -> str:
+    return (datetime.date(2026, 1, 15) - datetime.timedelta(days=n)).isoformat()
+
+
+class Journal:
+    """Journal days with the worklog shape `add_journal_note` writes."""
+
+    def __init__(self, g) -> None:
+        self.g = g
+        self.days: dict[int, int] = {}
+        self.roots: dict[int, object] = {}
+
+    def page(self, n: int) -> int:
+        d = day(n)
+        if d not in self.days:
+            self.days[d] = self.g.page(f"journal {d}", journal_day=d)
+        return self.days[d]
+
+    def note(self, n: int, time: str, agent: str, text: str, work: str = "acme",
+             task: str | None = None, uuid: int | None = None):
+        page = self.page(n)
+        root = self.roots.get(n)
+        if root is None:
+            root = self.roots[n] = self.g.block(page, "#_worklog")
+        group = self.g.block(page, f"#_work/{work}", parent=root.id)
+        parent = group
+        if task:
+            parent = self.g.block(page, f"(({task}))", parent=group.id)
+        return self.g.block(page, f"{time} {agent} {text}", parent=parent.id, n=uuid)
+
+
+@pytest.fixture
+def graph():
+    g = sample_graph()
+    g.page("_work/beta")
+    g.page("_agents/claude/bot", properties={"status": "active", "tags": ["_work/acme", "claude/code"]})
+    g.page("_agents/claude/helper", properties={"status": "", "tags": ["_work/Beta"]})
+    g.page("_agents/codex/quiet", properties={":status": "paused"})
+    g.page("_agents/claude/idle")
+    g.page("_agents/claude/hush")  # blacklisted below
+    g.page("_agents/claude/ghost", file=False)  # only mentioned somewhere: not registered
+    g.page("_agents/claude/deep/er")  # three levels: not an agent
+
+    j = Journal(g)
+    # bot: six lines over the last days (rhythm), one on a task anchor.
+    j.note(0, "09:00", "#_agents/claude/bot", "planned the day", uuid=100)
+    j.note(0, "11:00", "#_agents/claude/bot", f"wrote the parser, see (({uid(1)}))", task=uid(11), uuid=101)
+    j.note(1, "10:00", "#_agents/claude/bot", "reviewed the PR", uuid=102)
+    j.note(2, "10:00", "#_agents/claude/bot", "fixed a test", uuid=103)
+    j.note(8, "10:00", "#_agents/claude/bot", "older line", work="beta", uuid=104)
+    j.note(10, "10:00", "#_agents/claude/bot", "even older line", uuid=105)
+    # helper: two lines, signed with brackets once; one mentions bot (not bot's line).
+    j.note(0, "10:30", "#[[_agents/claude/helper]]", "asked [[_agents/claude/bot]] about it", work="beta", uuid=110)
+    j.note(3, "08:05", "#_agents/claude/helper", "set up [[Projects]]", work="beta", uuid=111)
+    # quiet: last wrote 40 days ago — outside every window, still its last line.
+    j.note(40, "07:15", "#_agents/codex/quiet", "the last word", uuid=120)
+    # Not lines: a hidden one, one under a hidden task anchor's group stays (task null),
+    # an untimed mention, a line by an unregistered page, a three-level page.
+    j.note(0, "12:00", "#_agents/claude/bot", "talked about [[secret]]", uuid=130)
+    j.note(1, "12:00", "#_agents/claude/bot", "worked on a hidden task", task=uid(30), uuid=131)
+    g.block(j.page(0), "met #_agents/claude/bot today", n=132)
+    j.note(0, "13:00", "#_agents/claude/ghost", "boo", uuid=133)
+    j.note(0, "13:30", "#_agents/claude/deep/er", "too deep", uuid=134)
+    j.note(0, "14:00", "#_agents/claude/hush", "hidden agent", uuid=135)
+    return g
+
+
+@pytest.fixture
+def config():
+    cfg = load_config(None)
+    cfg.blacklist.pages = ["secret", "_agents/claude/hush"]
+    return cfg
+
+
+@pytest.fixture
+def api(tmp_path, graph, config):
+    store = DeviceStore(tmp_path)
+    _, token = store.add("iPhone")
+    backend = Backend(graph)
+    app = build_app(store, reader_factory=lambda: Reader(backend, config, now=lambda: NOW))
+    client = TestClient(app, raise_server_exceptions=False)
+    client.headers["Authorization"] = f"Bearer {token}"
+    return client
+
+
+def by_id(answer: dict) -> dict:
+    return {a["id"]: a for a in answer["agents"]}
+
+
+def test_overview_lists_registered_visible_agents_latest_first(api):
+    r = api.get("/app/v1/agents")
+    assert r.status_code == 200
+    ids = [a["id"] for a in r.json()["agents"]]
+    # bot wrote last (11:00 today; the 12:00 line is hidden), then helper (10:30),
+    # quiet (40 days ago), and idle (never) last.
+    assert ids == ["claude/bot", "claude/helper", "codex/quiet", "claude/idle"]
+
+
+def test_overview_summary_fields(api):
+    agents = by_id(api.get("/app/v1/agents").json())
+    bot = agents["claude/bot"]
+    assert bot["status"] == "active"
+    assert bot["projects"] == ["acme", "beta"]  # its tag first, then where it logged
+    assert bot["last_note"] == {"uuid": uid(101), "date": iso(0), "time": "11:00", "work": "acme",
+                                "text": f"wrote the parser, see (({uid(1)}))"}
+    # Lines at days 0,0,1,1,2,8,10 (the hidden-task line counts; its task is hidden, not
+    # the line): gaps 2880, 8640, 1440, 120, 1260, 120 minutes, median (1260+1440)/2.
+    assert bot["rhythm_minutes"] == 1350
+    assert bot["notes_7d"] == 5
+    helper = agents["claude/helper"]
+    assert helper["status"] is None  # an empty property is no status
+    assert helper["projects"] == ["Beta"]  # as the page names it, once
+    assert helper["rhythm_minutes"] is None  # two lines: too few for a rhythm
+    assert helper["last_note"]["text"] == "asked [[_agents/claude/bot]] about it"
+    quiet = agents["codex/quiet"]
+    assert quiet["status"] == "paused"
+    assert quiet["last_note"]["date"] == iso(40) and quiet["last_note"]["text"] == "the last word"
+    assert quiet["notes_7d"] == 0 and quiet["rhythm_minutes"] is None
+    idle = agents["claude/idle"]
+    assert idle == {"id": "claude/idle", "status": None, "projects": [], "last_note": None,
+                    "rhythm_minutes": None, "notes_7d": 0}
+
+
+def test_overview_resolves_refs_in_last_notes(api):
+    resolved = api.get("/app/v1/agents").json()["resolved"]
+    assert uid(1) in resolved and resolved[uid(1)]["text"] == "Write report"
+
+
+def test_overview_reads_in_bulk(api, graph):
+    graph.calls.clear()
+    api.get("/app/v1/agents")
+    assert not [c for c in graph.calls if c.startswith("logseq.Editor.")]  # no per-agent calls
+    # taint (one blacklisted page each), registry, last days, lines, resolved refs
+    assert graph.calls.count("logseq.DB.datascriptQuery") <= 6
+
+
+def test_agent_detail_notes_newest_first_with_task(api):
+    r = api.get("/app/v1/agents/claude/bot")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["agent"]["id"] == "claude/bot"
+    notes = body["notes"]
+    assert [n["uuid"] for n in notes] == [uid(101), uid(100), uid(131), uid(102), uid(103)]
+    first = notes[0]
+    assert first["task"] == {"uuid": uid(11), "text": "Fix the bug"}
+    assert first["work"] == "acme" and first["time"] == "11:00" and first["date"] == iso(0)
+    assert notes[1]["task"] is None
+    assert notes[2]["task"] is None  # the anchor's task is on a hidden page
+    assert uid(1) in body["resolved"]
+
+
+def test_agent_detail_days(api):
+    notes = api.get("/app/v1/agents/claude/bot?days=1").json()["notes"]
+    assert [n["uuid"] for n in notes] == [uid(101), uid(100)]
+    notes = api.get("/app/v1/agents/claude/bot?days=31").json()["notes"]
+    assert [n["uuid"] for n in notes][-2:] == [uid(104), uid(105)]
+    assert notes[-2]["work"] == "beta"
+    old = api.get("/app/v1/agents/codex/quiet").json()
+    assert old["notes"] == [] and old["agent"]["last_note"]["uuid"] == uid(120)
+
+
+@pytest.mark.parametrize("days", ["0", "32", "x", "-1"])
+def test_agent_detail_bad_days(api, days):
+    r = api.get(f"/app/v1/agents/claude/bot?days={days}")
+    assert r.status_code == 400 and r.json()["error"]["code"] == "bad_request"
+
+
+@pytest.mark.parametrize("path", ["claude/nobody", "claude/hush", "claude/ghost", "claude/deep"])
+def test_agent_detail_unknown_or_hidden(api, path):
+    r = api.get(f"/app/v1/agents/{path}")
+    assert r.status_code == 404
+
+
+def test_agent_detail_is_case_insensitive(api):
+    r = api.get("/app/v1/agents/Claude/BOT")
+    assert r.status_code == 200 and r.json()["agent"]["id"] == "claude/bot"
+
+
+def test_mentions_and_hidden_lines_are_not_lines(api):
+    helper = api.get("/app/v1/agents/claude/helper").json()["notes"]
+    assert [n["uuid"] for n in helper] == [uid(110), uid(111)]
+    bot = {n["uuid"] for n in api.get("/app/v1/agents/claude/bot?days=31").json()["notes"]}
+    assert uid(110) not in bot  # helper's line that mentions bot
+    assert uid(130) not in bot  # it references a blacklisted page
+    assert uid(132) not in bot  # untimed mention
+
+
+def test_agent_exclude_hides_a_runtime(api, config):
+    config.worklog = WorklogCfg(enabled=True, agent_exclude=["codex"])
+    assert "codex/quiet" not in by_id(api.get("/app/v1/agents").json())
+    assert api.get("/app/v1/agents/codex/quiet").status_code == 404
+
+
+def test_backend_without_graph_is_an_error(api, graph):
+    graph.null_on = "logseq.DB.datascriptQuery"
+    r = api.get("/app/v1/agents")
+    assert r.status_code == 502
+
+
+def test_rhythm_median():
+    lines = [{"date": "2026-01-01", "time": t} for t in ("10:00", "10:10", "10:40", "11:40", "13:40")]
+    assert Agents._rhythm(lines) == 45  # gaps 10, 30, 60, 120
+    assert Agents._rhythm(lines[:4]) is None
+
+
+def test_requires_auth(tmp_path, graph, config):
+    app = build_app(DeviceStore(tmp_path), reader_factory=lambda: Reader(Backend(graph), config, now=lambda: NOW))
+    r = TestClient(app).get("/app/v1/agents")
+    assert r.status_code == 401
