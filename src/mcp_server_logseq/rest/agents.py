@@ -101,6 +101,20 @@ def _text_value(value: Any) -> str:
     return ", ".join(_str_list(value))
 
 
+_PROP_LINE_RE = re.compile(r"^\s*([A-Za-z][\w-]*)::[ \t]*(.*?)\s*$")
+
+
+def _raw_props(content: str) -> dict[str, str]:
+    """`key:: value` lines of a properties block, as written (keys lowercased, `_` → `-`).
+    Logseq's parsed value of `sources:: see [[X]]` is just `#{"X"}`; the line keeps the text."""
+    out: dict[str, str] = {}
+    for line in (content or "").splitlines():
+        m = _PROP_LINE_RE.match(line)
+        if m:
+            out.setdefault(m.group(1).lower().replace("_", "-"), m.group(2))
+    return out
+
+
 def _prop(props: dict, key: str) -> Any:
     """A page property by name, whatever shape the keys come in (`status`, `:status`)."""
     for k, v in props.items():
@@ -128,6 +142,7 @@ class Agents:
         )
         rows = [r for r in _rows(await self.reader.backend.call("logseq.DB.datascriptQuery", [dq]))
                 if isinstance(r, list) and len(r) >= 3 and isinstance(r[0], str) and isinstance(r[1], str)]
+        raw = await self._pre_blocks()
         allowed = {canon_page_name(a) for a in select_agents(
             [[r[0], r[1]] for r in rows], self.worklog.agent_namespace, self.worklog.agent_exclude)}
         bl = await self.reader.blacklist()
@@ -138,12 +153,32 @@ class Agents:
             if key not in allowed or key in out or bl.is_page_excluded(orig):
                 continue
             props = props if isinstance(props, dict) else {}
-            status = next(iter(_str_list(_prop(props, "status"))), None)
-            if status and (bl.is_page_excluded(status) or bl.leaks(status)):
+            lines = raw.get(name, {})
+            # status and sources as written in the page's first block; the parsed page property
+            # if there is no such line (a page whose properties aren't in a first block).
+            status_v = lines["status"] if "status" in lines else _prop(props, "status")
+            status = _text_value(status_v) if isinstance(status_v, str) else next(iter(_str_list(status_v)), None)
+            status = status or None
+            if status and (bl.is_page_excluded(status) or bl.leaks(status)
+                           or any(bl.is_page_excluded(n) for n in referenced_pages(status))):
                 status = None  # `status:: [[hidden page]]` must not name it
             tags = [t for t in _page_names(_prop(props, "tags")) if not bl.is_page_excluded(t)]
+            sources_v = lines["sources"] if "sources" in lines else _prop(props, "sources")
             out[key] = {"id": agent_id, "status": status, "projects": self._projects(tags),
-                        "tags": tags, "sources": self._sources(_prop(props, "sources"), bl)}
+                        "tags": tags, "sources": self._sources(sources_v, bl)}
+        return out
+
+    async def _pre_blocks(self) -> dict[str, dict[str, str]]:
+        """Agent page (canonical name) → the `key:: value` lines of its first, properties block."""
+        dq = (
+            "[:find ?n ?c :where [?p :block/name ?n] "
+            f"[(clojure.string/starts-with? ?n {_edn_dumps(self.ns + '/')})] [?p :block/file _] "
+            "[?b :block/page ?p] [?b :block/pre-block? true] [?b :block/content ?c]]"
+        )
+        out: dict[str, dict[str, str]] = {}
+        for r in _rows(await self.reader.backend.call("logseq.DB.datascriptQuery", [dq])):
+            if isinstance(r, list) and len(r) >= 2 and isinstance(r[0], str) and isinstance(r[1], str):
+                out.setdefault(r[0], _raw_props(r[1]))
         return out
 
     def _projects(self, tags: list[str]) -> list[str]:
@@ -387,13 +422,15 @@ REGISTER_WAIT = 1.0
 
 
 class AgentExists(Exception):
-    """409: the page is taken by another agent (or by a page that is no agent).
-    `agent` is that agent's summary, or None."""
+    """409: the page is taken by another agent (`agent_exists`), or the name is only
+    referenced somewhere — a page entity with no file, which `createPage` leaves untouched
+    (`page_referenced`). `agent` is that agent's summary, or None."""
 
-    def __init__(self, agent: Optional[dict], message: str) -> None:
+    def __init__(self, agent: Optional[dict], message: str, code: str = "agent_exists") -> None:
         super().__init__(message)
         self.agent = agent
         self.message = message
+        self.code = code
 
 
 @dataclass
@@ -469,6 +506,8 @@ class AgentWriter:
             bl = await reader.blacklist()
             if bl.is_page_excluded(page):
                 raise NotFound()
+            if bl.leaks(new.sources) or bl.leaks(new.status):
+                raise NotFound()  # it would be written, then read back as hidden
             if new.sources:
                 await self.w._refuse_hidden_refs(reader, new.sources)
             tags = await self._check_tags(new.tags, bl)
@@ -478,12 +517,13 @@ class AgentWriter:
             props = {"page_type": "#_Object", "tags": tags, "sources": new.sources, "status": new.status}
             await self.backend.call("logseq.Editor.createPage",
                                     [page, props, {"redirect": False, "createFirstBlock": False}])
-            agent = await self._registered(key)
-            if agent is None:
-                raise BackendError(502, "backend_error", "Logseq has not registered the agent page yet; retry it")
-            if not self._matches(agent, tags, new):
-                raise BackendError(502, "backend_error", "Logseq saved the agent page otherwise; re-read it")
-            return 201, {"agent": agent}
+        # Waiting for Logseq to write the page's file needs no lock: other writes go on meanwhile.
+        agent = await self._registered(key)
+        if agent is None:
+            raise BackendError(502, "backend_error", "Logseq has not registered the agent page yet; retry it")
+        if not self._matches(agent, tags, new):
+            raise BackendError(502, "backend_error", "Logseq saved the agent page otherwise; re-read it")
+        return 201, {"agent": agent}
 
     async def _check_tags(self, tags: list[str], bl) -> list[str]:
         """Each tag an existing visible page: its name as Logseq keeps it."""
@@ -502,18 +542,26 @@ class AgentWriter:
 
     async def _existing(self, entity: dict, key: str, tags: list[str], new: NewAgent) -> tuple[int, dict]:
         """The page is there already: a resend of this request (200), or taken (409)."""
+        agent = await self._summary(key)
+        if agent is not None:  # a registered agent: the same one (a resend), or another
+            if self._matches(agent, tags, new):
+                return 200, {"agent": agent}
+            raise AgentExists(agent, f"there is an agent {new.key} already")
         props = entity.get("properties") if isinstance(entity.get("properties"), dict) else {}
+        if _prop(props, "page-type") is None and _prop(props, "page_type") is None:
+            # Only referenced (a link, a signed line) — or a page that is no agent page:
+            # createPage would leave it as it is.
+            raise AgentExists(None, f"a page {new.key} is already referenced in the graph",
+                              code="page_referenced")
         same = (
             {canon_page_name(t) for t in _page_names(_prop(props, "tags"))} == {canon_page_name(t) for t in tags}
             and (_text_value(_prop(props, "status")) or "") == new.status
             and _text_value(_prop(props, "sources")) == new.sources
         )
-        agent = await self._summary(key)
         if not same:
-            raise AgentExists(agent, f"there is a page for {new.key} already")
-        if agent is None:  # ours, its file not written yet: the app tries again later
-            raise BackendError(502, "backend_error", "Logseq has not registered the agent page yet; retry it")
-        return 200, {"agent": agent}
+            raise AgentExists(None, f"there is a page for {new.key} already")
+        # Ours, from a request just before: its file isn't written yet. The app tries again.
+        raise BackendError(502, "backend_error", "Logseq has not registered the agent page yet; retry it")
 
     async def _summary(self, key: str) -> Optional[dict]:
         try:

@@ -157,9 +157,9 @@ def test_overview_reads_in_bulk(api, graph):
     graph.calls.clear()
     api.get("/app/v1/agents")
     assert not [c for c in graph.calls if c.startswith("logseq.Editor.")]  # no per-agent calls
-    # taint (one blacklisted page each), registry, the window's lines, older days, one
-    # walk-back read (quiet's last word), resolved refs
-    assert graph.calls.count("logseq.DB.datascriptQuery") <= 7
+    # taint (one blacklisted page each), registry, its first blocks, the window's lines,
+    # older days, one walk-back read (quiet's last word), resolved refs
+    assert graph.calls.count("logseq.DB.datascriptQuery") <= 8
 
 
 def test_agent_detail_notes_newest_first_with_task(api):
@@ -262,7 +262,7 @@ def test_walking_back_is_bounded(api, graph):
     graph.calls.clear()
     named = by_id(api.get("/app/v1/agents").json())["claude/named"]
     assert named["last_note"] is None
-    assert graph.calls.count("logseq.DB.datascriptQuery") <= 6 + WALK_ROUNDS
+    assert graph.calls.count("logseq.DB.datascriptQuery") <= 7 + WALK_ROUNDS
 
 
 def test_status_naming_a_hidden_page_is_dropped(api, graph):
@@ -365,6 +365,10 @@ def test_a_page_that_is_no_agent_is_409_without_one(wapi):
     # Mentioned somewhere, so Logseq has the page; createPage would leave it as it is.
     r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "ghost"})
     assert r.status_code == 409 and r.json()["agent"] is None
+    assert r.json()["error"]["code"] == "page_referenced"
+    # Whatever is asked for (empty status, no tags): never taken for "ours, not written yet".
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "ghost", "status": ""})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "page_referenced"
 
 
 @pytest.mark.parametrize("field,value", [
@@ -448,3 +452,39 @@ def test_tags_written_as_text_are_read_as_page_names(api, graph):
     graph.page("_agents/claude/text", properties={"tags": "#_work/acme, [[Notes]], #[[Big Page]], [[secret]]"})
     agent = by_id(api.get("/app/v1/agents").json())["claude/text"]
     assert agent["tags"] == ["_work/acme", "Notes", "Big Page"] and agent["projects"] == ["acme"]
+
+
+# -- creating: review fixes ---------------------------------------------------------
+
+
+def test_status_and_sources_are_read_as_written(api, graph):
+    # Logseq's parsed value of `sources:: see [[Projects]] and notes` is just the ref; the
+    # first block keeps the text — that is what an app copies.
+    pid = graph.page("_agents/claude/wordy", properties={"tags": ["_work/acme"], "sources": ["Projects"],
+                                                         "status": ["on hold"]})
+    graph.block(pid, "page_type:: #_Object\ntags:: #_work/acme\nsources:: see [[Projects]] and notes\n"
+                     "status:: on hold", pre_block=True)
+    wordy = by_id(api.get("/app/v1/agents").json())["claude/wordy"]
+    assert wordy["sources"] == "see [[Projects]] and notes" and wordy["status"] == "on hold"
+    assert wordy["tags"] == ["_work/acme"] and wordy["projects"] == ["acme"]
+
+
+def test_a_resend_after_a_reindex_is_still_200(wapi, graph):
+    client, _ = wapi
+    body = {"runtime": "claude", "name": "linked", "tags": ["Projects"], "sources": "[[Projects]]"}
+    assert client.post("/app/v1/agents", json=body).status_code == 201
+    # A re-index turns the page property into the parsed refs; the first block keeps the text.
+    page = next(p for p in graph.pages.values() if p.name == "_agents/claude/linked")
+    page.properties = {**page.properties, "sources": ["Projects"]}
+    again = client.post("/app/v1/agents", json=body)
+    assert again.status_code == 200 and again.json()["agent"]["sources"] == "[[Projects]]"
+
+
+def test_sources_that_leak_hidden_text_are_refused_before_writing(wapi, graph, config):
+    client, _ = wapi
+    hidden = graph.page("secret")
+    graph.block(hidden, "the launch code is swordfish-42")
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "leaky",
+                                            "sources": "the launch code is swordfish-42"})
+    assert r.status_code == 404
+    assert not [m for m, _ in graph.writes if m == "logseq.Editor.createPage"]

@@ -632,7 +632,7 @@ async def _conflict(request: Request, exc: Conflict) -> JSONResponse:
 
 async def _agent_exists(request: Request, exc: AgentExists) -> JSONResponse:
     return JSONResponse(
-        {"error": {"code": "agent_exists", "message": exc.message}, "agent": exc.agent},
+        {"error": {"code": exc.code, "message": exc.message}, "agent": exc.agent},
         status_code=409,
     )
 

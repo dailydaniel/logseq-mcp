@@ -298,6 +298,11 @@ class FakeLogseq:
         return [self.blocks[i].content for i in self.top[p.id]] if p else []
 
     def _query(self, dq: str) -> list:
+        m = re.search(r'\(clojure\.string/starts-with\? \?n "([^"]+)"\)\] \[\?p :block/file _\]', dq)
+        if m and ":block/pre-block? true" in dq:  # agent pages' first, properties blocks
+            return [[canon_page_name(self.pages[b.page].name), b.content] for b in self.blocks.values()
+                    if b.pre_block and self.pages[b.page].file
+                    and canon_page_name(self.pages[b.page].name).startswith(m.group(1))]
         m = re.search(r'\(clojure\.string/starts-with\? \?name "([^"]+)"\)\] \[\?p :block/file _\]', dq)
         if m and ":block/properties" in dq:  # the agents' registry, with page properties
             for pid in list(self._file_due):  # Logseq's file writes catch up
