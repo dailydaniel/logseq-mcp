@@ -11,7 +11,7 @@ from __future__ import annotations
 import datetime
 import functools
 import json
-from typing import Annotated, Any, Callable, Optional
+from typing import Annotated, Any, Callable, Literal, Optional
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
@@ -27,7 +27,7 @@ from . import resolve as rsv
 from . import worklog as wl
 from . import writes as w
 from .config import AppConfig, CompiledQuery
-from .guide import render_guide
+from .guide import ALL_TOPICS, render_guide
 from .journal import ISO_DATE_RE, journal_page
 from .normalize import normalize_block
 from .writelock import write_lock
@@ -394,25 +394,20 @@ async def list_pages(
 
 
 @tool()
-async def get_logseq_guide() -> dict:
+async def get_logseq_guide(
+    topic: Annotated[Optional[Literal["core", "queries", "tasks", "worklog", "setup"]], Field(description="Omit (or core) for the core guide")] = None,
+) -> dict:
     """Return the authoritative guide for querying and writing this Logseq graph.
 
-    Read this once before using the other tools — it covers the verified Datalog
-    gotchas (lowercase names, prefix descendants, marker/journal-day types, tags vs
-    refs, read/write scoping) so you don't have to rediscover them.
-    """
-    return {"guide": render_guide(_cfg().write.agent_write_prefix)}
-
-
-@tool()
-async def list_custom_queries() -> dict:
-    """List the named custom queries available from the server config."""
-    return {
-        "queries": [
-            {"name": cq.name, "description": cq.description, "tool": cq.register_as_tool}
-            for cq in _cfg().queries.values()
-        ]
-    }
+    Read the core once before using the other tools; it names the other topics.
+    `setup` returns a section for an instructions file (CLAUDE.md, AGENTS.md) —
+    fetch it only when the user asks to set that up."""
+    if topic == "setup":
+        return {"topic": "setup", **wl.setup_template(_cfg())}
+    part = None if topic in (None, "", "core") else topic
+    text = render_guide(_cfg().write.agent_write_prefix, part)
+    return {"topic": part or "core", "guide": text,
+            **({"topics": list(ALL_TOPICS)} if part is None else {})}
 
 
 async def _run_named_query(cq: CompiledQuery, inputs: Optional[list[Any]]) -> dict:
@@ -425,15 +420,26 @@ async def _run_named_query(cq: CompiledQuery, inputs: Optional[list[Any]]) -> di
     return {"name": cq.name, "count": len(blocks), "results": blocks}
 
 
+def _query_catalogue() -> dict:
+    return {
+        "queries": [
+            {"name": cq.name, "description": cq.description}
+            for cq in _cfg().queries.values()
+        ]
+    }
+
+
 @tool()
 async def custom_query(
-    name: Annotated[str, Field(description="Name of a configured query")],
+    name: Annotated[Optional[str], Field(description="Name of a configured query; omit to list them")] = None,
     inputs: Annotated[Optional[list[Any]], Field(description="Override the query's inputs")] = None,
 ) -> dict:
-    """Run a named custom query from the server config."""
+    """Run a named custom query from the server config; with no name, list them."""
+    if not name:
+        return _query_catalogue()
     cq = _cfg().queries.get(name)
     if cq is None:
-        raise ValueError(f"no custom query named {name!r}; see list_custom_queries")
+        raise ValueError(f"no custom query named {name!r}; call custom_query() to list them")
     return await _run_named_query(cq, inputs)
 
 
@@ -582,40 +588,25 @@ async def set_page_properties(
 
 @tool()
 @locked
-async def edit_block(
-    uuid: Annotated[str, Field(description="Block UUID — read it first (read_block/read_page)")],
-    old_content: Annotated[str, Field(description="The block's EXACT current full content (its raw_content); the edit is rejected unless it matches. `id::` lines are ignored in the match")],
-    new_content: Annotated[str, Field(description="Replacement full content for the block")],
-) -> dict:
-    """Replace a block's content, confined to the agent namespace.
-
-    Read the block first: you must pass its exact current content as `old_content`.
-    The edit is rejected if it doesn't match (you didn't read it, or it changed) —
-    this enforces read-before-write and guards a concurrent edit. The block must
-    live under the agent namespace. To change a task's status use set_task_status.
-    An `id::` line (Logseq adds one once a block is referenced) is ignored in the
-    match, so content read before it appeared still matches."""
-    res = await w.edit_block(_cfg(), get_client(), uuid, old_content, new_content)
-    await audit.log_write(_cfg(), get_client(), "edited block", f"(({uuid})) on [[{res['page']}]]")
-    await _persist_refs(new_content, own=uuid)
-    return res
-
-
-@tool()
-@locked
 async def edit_blocks(
-    edits: Annotated[list[dict], Field(description="List of {uuid, old_content, new_content}, each exactly as edit_block takes them")],
+    edits: Annotated[list[dict], Field(description="List of {uuid, old_content, new_content}: old_content is the block's EXACT current raw_content (read it first; id:: lines are ignored), new_content replaces it whole. One edit = a one-item list")],
 ) -> dict:
-    """Apply many block edits in one call, each checked like edit_block.
+    """Replace the content of existing blocks in the agent namespace.
 
-    Per item: a block that changed since you read it (or lies outside the agent
+    Read-before-write: an edit applies only if `old_content` matches the block as it
+    is now. A block that changed since you read it (or lies outside the agent
     namespace) lands in `rejected` with the reason, and the others still apply —
-    re-read and retry the rejected ones. One audit line for the whole batch."""
+    re-read and retry those. If none applies, the call fails with every reason.
+    Task status: set_task_status."""
     res = await w.edit_blocks(_cfg(), get_client(), edits)
+    if not res["applied"]:
+        reasons = "; ".join(f"{r.get('uuid')}: {r.get('reason')}" for r in res["rejected"])
+        raise ValueError(f"no edit applied — {reasons}")
     if res["applied"]:
+        n = len(res["applied"])
         pages = sorted({a["page"] for a in res["applied"]})
         links = ", ".join(f"[[{p}]]" for p in pages)
-        await audit.log_write(_cfg(), get_client(), f"edited {len(res['applied'])} blocks on", links)
+        await audit.log_write(_cfg(), get_client(), f"edited {n} block{'s' if n > 1 else ''} on", links)
         applied = {a["uuid"] for a in res["applied"]}
         texts = [e.get("new_content") for e in edits
                  if isinstance(e, dict) and isinstance(e.get("uuid"), str) and e["uuid"] in applied]
@@ -643,16 +634,9 @@ async def add_journal_tasks(
 ) -> dict:
     """Add new TODO tasks to the user's journal, under an existing block.
 
-    Only for a list the user has approved in this conversation, word for word — the
-    server cannot check that, so it is on you. The tasks become the last children
-    of `parent`, which must be on a journal page and under a configured tag
-    (`[tasks].journal_tags`, e.g. #_study, #_work/…; never …/archive/…).
-
-    Append-only: nothing existing is edited (only `parent` may get a persisted `id::`
-    line, as Logseq adds when a block is referenced). A task already open under the same tag
-    (same text, ignoring case, links and priority) is not added again; it comes back
-    in `duplicates` with its uuid. `added` lists the new tasks' uuids — use those
-    for set_task_status. For tasks in the agent namespace use create_task."""
+    Only a list the user approved in this conversation, word for word. Append-only;
+    an exact duplicate under the same tag comes back in `duplicates`; `added` holds
+    the new uuids. Agent tasks: create_task (guide topic `tasks`)."""
     res = await jt.add_journal_tasks(_cfg(), get_client(), parent, tasks)
     if res["added"]:
         n = len(res["added"])
@@ -671,57 +655,32 @@ async def add_journal_tasks(
 
 
 @tool()
-async def list_work_projects() -> dict:
-    """List the projects a worklog note can be filed under.
-
-    This is the closed set `add_journal_note` accepts for `work` — read it first
-    instead of guessing a project name."""
-    projects = await wl.list_projects(_cfg(), get_client())
-    return {"count": len(projects), "projects": projects}
-
-
-@tool()
 async def list_agents() -> dict:
-    """List the agent names a worklog note can be signed with, as `<runtime>/<name>`.
+    """List the registered agents (`<runtime>/<name>`) and the worklog projects.
 
-    This is the closed set `add_journal_note` accepts for `agent` — any runtime
-    (claude, codex, ...). Use your own name, the one this session runs as. The
-    server cannot tell who is calling, so signing honestly is on you."""
+    The closed sets `add_journal_note` accepts for `agent` and `work`. Sign with
+    your own name: the server cannot tell who is calling."""
     agents = await wl.list_agents(_cfg(), get_client())
-    return {"count": len(agents), "agents": agents}
+    projects = await wl.list_projects(_cfg(), get_client())
+    return {"count": len(agents), "agents": agents, "projects": projects}
 
 
 @tool()
 @locked
 async def add_journal_note(
     text: Annotated[str, Field(description="What you did, one line, no task marker — the server prefixes the time")],
-    work: Annotated[str, Field(description="Project to file the note under; must be one from list_work_projects")],
+    work: Annotated[str, Field(description="Project to file the note under; one of the projects from list_agents")],
     agent: Annotated[str, Field(description="Your own agent name from list_agents, as <runtime>/<name> (a bare name is accepted when only one runtime has it) — written into the note as a tag")],
     task: Annotated[Optional[str], Field(description="UUID of the task block this note belongs to; the note nests under a ((ref)) to it")] = None,
 ) -> dict:
     """Log a unit of work to today's journal, under its project (and task).
 
-    The note lands as `HH:MM #<agent page> <text>`, nested under the project group
-    and, when a task is given, under a reference to that task — the same shape a
-    human keeps by hand. The server stamps the time, so never write one into
-    `text`, and sign with your OWN name: the server cannot verify who is calling.
-
-    This channel is append-only and confined to today's journal: it cannot edit
-    or delete anything (a block it references may get a persisted `id::` line, as
-    Logseq adds), `work` must come from `list_work_projects`, `agent` from
-    `list_agents`, and `task` must be an existing task block."""
+    Lands as `HH:MM #<agent page> <text>` under the project group and the task
+    ref. The server stamps the time; sign with your OWN name. Append-only, today's
+    journal only (guide topic `worklog`)."""
     res = await wl.add_journal_note(_cfg(), get_client(), text, work, agent, task)
     await _persist_refs(text)
     return res
-
-
-@tool()
-async def get_worklog_setup_template() -> dict:
-    """Return the worklog section for an agent's instructions file (CLAUDE.md, AGENTS.md).
-
-    Call it ONLY when the user asks you to add worklog instructions to such a file —
-    never to log work (that is `add_journal_note`). The result says how to fill it in."""
-    return wl.setup_template(_cfg())
 
 
 # ---------------------------------------------------------------------------

@@ -222,3 +222,34 @@ def test_edit_blocks_read_back_ignores_an_id_line_logseq_keeps() -> None:
     ]))
     assert res["applied"] == [{"uuid": "a", "page": "byAgent/cards/x"}]
     assert res["rejected"] == []
+
+
+# --- 0.23: edit_block is gone, so a fully rejected edit_blocks call must fail loudly ---
+
+def test_an_edit_blocks_call_with_nothing_applied_fails_with_the_reasons(monkeypatch) -> None:
+    import asyncio as _aio
+
+    import pytest as _pytest
+
+    from mcp_server_logseq import server
+    from mcp_server_logseq.config import load_config
+
+    async def all_rejected(cfg, client, edits):
+        return {"applied": [], "rejected": [{"uuid": "u1", "reason": "old_content does not match"}]}
+
+    monkeypatch.setattr(server.w, "edit_blocks", all_rejected)
+    monkeypatch.setattr(server, "app_config", load_config(None))
+    with _pytest.raises(ValueError, match="no edit applied — u1: old_content does not match"):
+        _aio.run(server.edit_blocks([{"uuid": "u1", "old_content": "a", "new_content": "b"}]))
+
+
+def test_the_guide_accepts_the_topic_it_reports(monkeypatch) -> None:
+    import asyncio as _aio
+
+    from mcp_server_logseq import server
+    from mcp_server_logseq.config import load_config
+
+    monkeypatch.setattr(server, "app_config", load_config(None))
+    core = _aio.run(server.get_logseq_guide())
+    again = _aio.run(server.get_logseq_guide("core"))
+    assert core["topic"] == again["topic"] == "core" and core["guide"] == again["guide"]

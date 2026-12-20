@@ -33,6 +33,16 @@ def test_the_wire_form_is_compact_json() -> None:
     assert server._wire("plain text") == "plain text"
 
 
+# The whole static tool surface. A new tool costs every agent context on every
+# session: adding one should be a decision, so it has to be made here too.
+STATIC_TOOLS = [
+    "search", "find_tasks", "list_pages", "get_logseq_guide", "custom_query",
+    "datascript_query", "read_page", "read_block", "write_note", "create_task",
+    "set_page_properties", "edit_blocks", "set_task_status", "add_journal_tasks",
+    "list_agents", "add_journal_note",
+]
+
+
 def test_registered_tools_keep_their_name_signature_and_docs() -> None:
     server.app_config = load_config(None)
 
@@ -44,7 +54,7 @@ def test_registered_tools_keep_their_name_signature_and_docs() -> None:
     wn = tools["write_note"]
     assert "block_uuids" in wn.inputSchema["properties"]["blocks"]["description"]
     assert tools["edit_blocks"].inputSchema["required"] == ["edits"]
-    assert len(tools) == 20
+    assert sorted(tools) == sorted(STATIC_TOOLS)
 
 
 def test_a_called_tool_answers_in_compact_json() -> None:
@@ -56,5 +66,7 @@ def test_a_called_tool_answers_in_compact_json() -> None:
         return blocks[0].text
 
     text = asyncio.run(main())
-    assert text.startswith('{"guide":"')
-    assert json.loads(text)["guide"].startswith("# Logseq MCP")
+    assert text.startswith('{"topic":"core","guide":"')
+    body = json.loads(text)
+    assert body["guide"].startswith("# Logseq MCP")
+    assert body["topics"] == ["queries", "tasks", "worklog", "setup"]

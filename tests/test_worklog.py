@@ -520,3 +520,21 @@ def test_the_task_anchor_gives_the_task_an_id(tmp_path: Path) -> None:
     with_id = _FakeClient(blocks={TASK_UUID: f"DOING x\nid:: {TASK_UUID}"})
     asyncio.run(add_journal_note(cfg, with_id, "a", "dynamo", AGENT, TASK_UUID, now=STAMP))
     assert not any(m == "logseq.Editor.upsertBlockProperty" for m, _ in with_id.calls)
+
+
+def test_list_agents_also_returns_the_projects(monkeypatch) -> None:
+    """0.23: list_work_projects is gone; list_agents answers both closed sets."""
+    from mcp_server_logseq import server
+
+    async def agents(cfg, client):
+        return ["claude/a", "codex/b"]
+
+    async def projects(cfg, client):
+        return ["dynamo", "project"]
+
+    monkeypatch.setattr(server.wl, "list_agents", agents)
+    monkeypatch.setattr(server.wl, "list_projects", projects)
+    monkeypatch.setattr(server, "app_config", object())
+    monkeypatch.setattr(server, "get_client", lambda: None)
+    res = asyncio.run(server.list_agents())
+    assert res == {"count": 2, "agents": ["claude/a", "codex/b"], "projects": ["dynamo", "project"]}

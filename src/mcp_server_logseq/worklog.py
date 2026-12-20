@@ -412,7 +412,7 @@ as a section of it, keeping what is already there, with every <placeholder> fill
 - `<runtime>/<name>`: your own name from `list_agents`. If it is not there, stop and
   ask the user to create the page `{agents}/<runtime>/<name>` in Logseq — you cannot
   register yourself.
-- `<project>`: one of `list_work_projects`; ask the user if it is not obvious.
+- `<project>`: one of the `projects` from `list_agents`; ask the user if it is not obvious.
 - Read the agent page: step 1 of the template relies on its `tags` naming the
   project page. If they don't, ask the user to add it.
 

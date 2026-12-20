@@ -660,9 +660,9 @@ def test_rest_writes_do_not_overlap(graph, config):
 # Every MCP tool is locked unless it is known to only read: a new write tool
 # fails this test until it takes the lock (or is listed here as read-only).
 READ_ONLY_TOOLS = {
-    "search", "find_tasks", "list_pages", "get_logseq_guide", "list_custom_queries",
-    "custom_query", "datascript_query", "read_page", "read_block", "query_now",
-    "query_week_plan", "list_work_projects", "list_agents", "get_worklog_setup_template",
+    "search", "find_tasks", "list_pages", "get_logseq_guide", "custom_query",
+    "datascript_query", "read_page", "read_block", "query_now", "query_week_plan",
+    "list_agents",
 }
 
 
@@ -682,20 +682,20 @@ def test_every_mcp_tool_that_can_write_takes_the_lock():
 def test_an_mcp_write_waits_for_a_rest_write(monkeypatch):
     ran: list[str] = []
 
-    async def fake_edit_block(cfg, client, uuid, old, new):
+    async def fake_edit_blocks(cfg, client, edits):
         ran.append("mcp")
-        return {"uuid": uuid, "page": "byAgent/x"}
+        return {"applied": [{"uuid": edits[0]["uuid"], "page": "byAgent/x"}], "rejected": []}
 
     async def no_audit(*a, **k):
         return None
 
-    monkeypatch.setattr(server.w, "edit_block", fake_edit_block)
+    monkeypatch.setattr(server.w, "edit_blocks", fake_edit_blocks)
     monkeypatch.setattr(server.audit, "log_write", no_audit)
     monkeypatch.setattr(server, "app_config", load_config(None))
 
     async def scenario():
         async with write_lock():  # a REST write in progress
-            t = asyncio.create_task(server.edit_block(uid(1), "a", "b"))
+            t = asyncio.create_task(server.edit_blocks([{"uuid": uid(1), "old_content": "a", "new_content": "b"}]))
             await asyncio.sleep(0.02)
             assert ran == []
             ran.append("rest done")

@@ -310,8 +310,8 @@ indented, fully-keyed form.
 - **list_pages** — page names under a namespace `prefix?` (`depth?` limits levels).
   Discovers a namespace's child pages, which are separate pages a parent's
   `read_page` won't show. Structure only, not block content.
-- **custom_query** — run a named query from the config (`name`, `inputs?`).
-- **list_custom_queries** — list the configured queries.
+- **custom_query** — run a named query from the config (`name`, `inputs?`); with
+  no `name` it lists the configured queries.
 - **datascript_query** — run a raw Datalog query (`query`, `inputs?`, `rules?`).
 
 ### Guide
@@ -319,6 +319,9 @@ indented, fully-keyed form.
   graph (verified Datalog gotchas: lowercase names, prefix descendants, marker and
   journal-day types, tags vs refs, read/write scoping). A single source of truth
   co-located with the server, so agents don't re-derive (and mis-derive) behaviour.
+  Split by `topic?` so a call costs what the caller needs: the core by default
+  (tools, block fields, writing, editing), then `queries`, `tasks`, `worklog`, and
+  `setup` — the worklog section for an agent's instructions file (below).
 
 ### Read
 - **read_page** — a page as a normalized block tree (`page`, `depth?`). A date
@@ -334,13 +337,12 @@ indented, fully-keyed form.
   persisted `id::`, and its uuid is returned.
 - **set_page_properties** — set/remove page properties (`subpath`, `properties`;
   a `null` value removes one).
-- **edit_block** — replace one block's content (`uuid`, `old_content`,
-  `new_content`). Read-before-write is enforced: the edit is rejected unless
-  `old_content` matches the block's exact current content (`id::` lines aside).
-  Agent namespace only.
-- **edit_blocks** — many `edit_block` edits in one call (`edits`), checked per item:
-  the ones that pass apply and are read back, the rest come back as `rejected` with
-  the reason. One audit line per batch.
+- **edit_blocks** — replace existing blocks' content (`edits`: a list of `{uuid,
+  old_content, new_content}`; one edit is a one-item list). Read-before-write is
+  enforced per item: an edit is rejected unless `old_content` matches the block's
+  exact current content (`id::` lines aside). Agent namespace only. The edits that
+  pass apply and are read back, the rest come back as `rejected` with the reason.
+  One audit line per call.
 
 ### Tasks
 - **create_task** — create a task block in the agent namespace (`title`, `agent`,
@@ -362,7 +364,7 @@ indented, fully-keyed form.
 In a file graph a block keeps its uuid across a re-index only through an `id::`
 line. Logseq's editor writes that line when you make a reference by hand; writes
 through its plugin API do not. So every `((uuid))` this server writes — in a
-tool's content (`write_note`, `edit_block(s)`, `create_task` with `blocks_on`,
+tool's content (`write_note`, `edit_blocks`, `create_task` with `blocks_on`,
 journal tasks, worklog notes), in an audit line (`edited block ((…))`, `moved
 task ((…))`, `added N tasks under ((…))`), as a worklog task anchor, or from the
 app — gives the block it references an `id::` when it has none, with
@@ -373,9 +375,8 @@ A page's properties block is left alone, and so is a block hidden by the
 blacklist. Best effort, after the write: a failure is logged and never
 fails it.
 
-Because that line can appear after an agent read a block, `edit_block` and
-`edit_blocks` ignore `id::` lines when they match `old_content` and read back the
-edit; Logseq adds the same line when you reference an agent's block by hand.
+Because that line can appear after an agent read a block, `edit_blocks` ignores
+`id::` lines when it matches `old_content` and reads back the edit; Logseq adds the same line when you reference an agent's block by hand.
 
 ### Worklog (today's journal; `[worklog].enabled`)
 An agent that does work should be able to say so where the rest of the work is
@@ -388,19 +389,19 @@ recorded — the journal — in the same shape a human keeps by hand:
       17:50 #_agents/claude/work-scout told how to update
 ```
 
-- **list_work_projects** — the closed set of projects a note may be filed under
-  (the direct children of `[worklog].namespace`, minus `exclude`).
-- **list_agents** — the closed set of names a note may be signed with, as
-  `<runtime>/<name>`: the pages exactly two levels below the agent registry
-  `[worklog].agent_namespace` (default `_agents`), from any runtime — a new one
-  (`_agents/codex/...`) needs no config.
+- **list_agents** — the two closed sets a note is checked against: `agents`, the
+  names it may be signed with, as `<runtime>/<name>` (the pages exactly two levels
+  below the agent registry `[worklog].agent_namespace`, default `_agents`, from any
+  runtime — a new one, `_agents/codex/...`, needs no config); and `projects`, the
+  projects it may be filed under (the direct children of `[worklog].namespace`,
+  minus `exclude`).
 - **add_journal_note** — append `HH:MM #<agent> <text>` to today's journal under a
   project (`text`, `work`, `agent`, `task?`), nested under a `((ref))` when a task
   is given.
-- **get_worklog_setup_template** — the worklog section for an agent's instructions
-  file (CLAUDE.md, AGENTS.md): which task to log under, when to move its status,
-  what an entry looks like. Called only when the user asks to set that up — "add
-  the worklog to CLAUDE.md" in any session is enough. The template is
+- **get_logseq_guide(topic="setup")** — the worklog section for an agent's
+  instructions file (CLAUDE.md, AGENTS.md): which task to log under, when to move
+  its status, what an entry looks like. Fetched only when the user asks to set that
+  up — "add the worklog to CLAUDE.md" in any session is enough. The template is
   [`worklog_setup.md`](src/mcp_server_logseq/worklog_setup.md).
 
 The signature sits **inline on the note**, not as a grouping level: several agents
