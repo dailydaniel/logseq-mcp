@@ -9,8 +9,9 @@
 # precompact  an instruction for the compaction summary (Claude Code PreCompact)
 #
 # Who:   $LOGSEQ_AGENT (<runtime>/<name>), else the longest path prefix of the
-#        working directory in the map file ($LOGSEQ_MEMORY_MAP, default
-#        ~/.config/logseq-memory/agents), one "<dir> <runtime>/<name>" per line.
+#        working directory (as `pwd -P` prints it) in the map file
+#        ($LOGSEQ_MEMORY_MAP, default ~/.config/logseq-memory/agents), one
+#        "<dir> <runtime>/<name>" per line.
 # Where: $LOGSEQ_MEMORY_URL or ~/.config/logseq-memory/url (the MCP server's
 #        base, e.g. http://100.64.0.1:8000); the bearer token from
 #        $LOGSEQ_MCP_HTTP_TOKEN or ~/.config/logseq-memory/token (chmod 600).
@@ -25,9 +26,14 @@ token="${LOGSEQ_MCP_HTTP_TOKEN:-$(cat "${LOGSEQ_MEMORY_TOKEN_FILE:-$cfg/token}" 
 agent="$LOGSEQ_AGENT"
 if [ -z "$agent" ]; then
   dir="$(pwd -P)"
+  # A line is "<folder> <runtime>/<name>": the name is the last field, the folder
+  # everything before it (spaces allowed). The longest folder wins; of equal ones,
+  # the last line.
   agent=$(awk -v d="$dir" '
-    $1 !~ /^#/ && NF >= 2 && index(d "/", $1 "/") == 1 && length($1) > best { best = length($1); a = $2 }
-    END { print a }' "${LOGSEQ_MEMORY_MAP:-$cfg/agents}" 2>/dev/null)
+    /^[ \t]*#/ || NF < 2 { next }
+    { a = $NF; f = $0; sub(/[ \t]+[^ \t]+[ \t]*$/, "", f); sub(/^[ \t]+/, "", f)
+      if (index(d "/", f "/") == 1 && length(f) >= best) { best = length(f); ag = a } }
+    END { print ag }' "${LOGSEQ_MEMORY_MAP:-$cfg/agents}" 2>/dev/null)
 fi
 [ -n "$url" ] && [ -n "$token" ] && [ -n "$agent" ] || exit 0
 curl -sf -m 2 -H "Authorization: Bearer $token" "${url%/}/context/$agent?event=$event" 2>/dev/null

@@ -373,3 +373,34 @@ def test_the_packaged_hook_is_valid_sh() -> None:
     script = mem.setup()["hook_script"]
     sh = shutil.which("sh")
     assert sh and subprocess.run([sh, "-n"], input=script.encode(), check=False).returncode == 0
+
+
+def test_the_hook_picks_the_agent_by_folder(tmp_path) -> None:
+    """The real script, with a fake curl that prints the URL it was given."""
+    import os
+    import subprocess
+
+    script = tmp_path / "memory-hook"
+    script.write_text(mem.setup()["hook_script"])
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text('#!/bin/sh\nfor a; do last="$a"; done\necho "$last"\n')
+    (bin_dir / "curl").chmod(0o755)
+    spaced = tmp_path / "My Projects" / "foo"
+    spaced.mkdir(parents=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    real = lambda p: os.path.realpath(p)  # what `pwd -P` prints (macOS: /private/var/...)
+    (tmp_path / "agents").write_text(
+        f"# map\n{real(proj)} claude/old\n{real(proj)} claude/new\n{real(tmp_path / 'My Projects')} claude/spaced\n"
+    )
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "LOGSEQ_MEMORY_URL": "http://h:8000/",
+           "LOGSEQ_MCP_HTTP_TOKEN": "t", "LOGSEQ_MEMORY_MAP": str(tmp_path / "agents"), "HOME": str(tmp_path)}
+
+    def hook(cwd, *args):
+        return subprocess.run(["sh", str(script), *args], cwd=cwd, env=env, capture_output=True, text=True)
+
+    assert hook(proj).stdout.strip() == "http://h:8000/context/claude/new?event=start"
+    assert hook(spaced, "compact").stdout.strip() == "http://h:8000/context/claude/spaced?event=compact"
+    out = hook(tmp_path)
+    assert out.stdout == "" and out.returncode == 0

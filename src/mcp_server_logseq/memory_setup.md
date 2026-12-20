@@ -1,9 +1,10 @@
 ## Memory hook — this agent gets its pinned pages when a session starts
 
-Per agent, always:
-1. Add one line to `~/.config/logseq-memory/agents` (create the folder and the
-   file if missing): `<absolute path of your working folder> <runtime>/<name>`.
-   The longest matching folder wins; leave the other lines alone.
+Per agent:
+1. In `~/.config/logseq-memory/agents` (create the folder and the file if
+   missing), one line `<folder> <runtime>/<name>`, where `<folder>` is exactly what
+   `pwd -P` prints in your working folder. If a line for that folder is there,
+   replace it — one line per folder; leave the other lines alone.
 
 Per machine and harness, once — check first, don't redo what is there:
 2. `~/bin/memory-hook` exists and is executable; otherwise write `hook_script`
@@ -11,8 +12,11 @@ Per machine and harness, once — check first, don't redo what is there:
 3. `~/.config/logseq-memory/url` holds this server's base URL: the URL of this
    MCP server in your MCP config, without the trailing `/mcp`.
 4. `~/.config/logseq-memory/token` (mode 600) holds the bearer token this MCP
-   connection uses. Never print it or put it in the chat; if you cannot copy it
-   from the MCP config without showing it, ask the user to create the file.
+   connection uses. Never print it, and never read a config file that holds it
+   with a tool that shows the content: copy it with one command that prints
+   nothing — for Claude Code's user config, for example,
+   `umask 077; python3 -c 'import json,os;h=json.load(open(os.path.expanduser("~/.claude.json")))["mcpServers"]["<server>"]["headers"]["Authorization"];open(os.path.expanduser("~/.config/logseq-memory/token"),"w").write(h.split()[-1]+"\n")'`.
+   If you can't do that unseen, ask the user to create the file.
 5. Your harness runs the hook. This changes how every session of that harness
    starts: show the user the change and make it only after their yes.
    - Claude Code — merge into `hooks` of `~/.claude/settings.json`, keeping every
