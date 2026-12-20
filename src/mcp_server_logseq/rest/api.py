@@ -40,6 +40,7 @@ from .backend import Backend, BackendError
 from .blocks import _PROP_RE, is_uuid
 from .cards import Cards
 from .devices import Device, DeviceStore, StateError, TailnetIpTaken, check_platform
+from .plans import PlanWriter, parse_groups
 from ..normalize import MARKERS
 from .reads import BadRequest, NotFound, Reader, _parse_day
 from .tailscale import normalize_ip
@@ -208,6 +209,10 @@ async def tasks(request: Request) -> JSONResponse:
     return JSONResponse(
         await _reader(request).tasks(p.get("marker"), p.get("priority"), p.get("project"), p.get("area"))
     )
+
+
+async def plan_sections(request: Request) -> JSONResponse:
+    return JSONResponse(await _reader(request).plan_sections())
 
 
 # -- pairing ------------------------------------------------------------------
@@ -486,6 +491,35 @@ async def patch_block(request: Request) -> JSONResponse:
     return await _audited(request, "PATCH /blocks", lambda: path_uuid, run)
 
 
+async def post_plan(request: Request) -> JSONResponse:
+    data: dict = {}
+
+    async def run():
+        data.update(await _body(request))
+        _fields(data, ("id", "date", "groups"))
+        plan_id = _uuid(data["id"], "id")
+        if not isinstance(data["date"], str):
+            raise BadRequest("date must be YYYY-MM-DD")
+        day = _parse_day(data["date"])
+        groups = parse_groups(data["groups"], taken=(plan_id,))
+        return await PlanWriter(_writer(request)).create(plan_id, day, groups)
+
+    return await _audited(request, "POST /plans", lambda: data.get("id"), run)
+
+
+async def post_plan_groups(request: Request) -> JSONResponse:
+    path_uuid = request.path_params["uuid"]
+
+    async def run():
+        plan_id = _uuid(path_uuid, "the plan uuid")
+        data = await _body(request)
+        _fields(data, ("groups",))
+        groups = parse_groups(data["groups"], taken=(plan_id,))
+        return await PlanWriter(_writer(request)).add(plan_id, groups)
+
+    return await _audited(request, "POST /plans/groups", lambda: path_uuid, run)
+
+
 _TASK_FIELDS = ("marker", "priority", "scheduled", "deadline")
 
 
@@ -625,6 +659,9 @@ def build_app(
             Route(f"{PREFIX}/search", search, methods=["GET"]),
             Route(f"{PREFIX}/tasks", tasks, methods=["GET"]),
             Route(f"{PREFIX}/tasks/{{uuid}}", patch_task, methods=["PATCH"]),
+            Route(f"{PREFIX}/plans/sections", plan_sections, methods=["GET"]),
+            Route(f"{PREFIX}/plans", post_plan, methods=["POST"]),
+            Route(f"{PREFIX}/plans/{{uuid}}/groups", post_plan_groups, methods=["POST"]),
             Route(f"{PREFIX}/cards/decks", card_decks, methods=["GET"]),
             Route(f"{PREFIX}/cards/due", cards_due, methods=["GET"]),
             Route(f"{PREFIX}/cards/{{uuid}}/review", review_card, methods=["POST"]),

@@ -3,7 +3,7 @@
 **Status: design contract, partly implemented** (steps 2–4 of §7, pairing
 and cards from step 5: the listener, device tokens, `kvali devices`,
 `kvali pair`, `POST /pair`, `GET /meta`, the read endpoints, the owner's writes
-and flashcards; server 0.19.1; the agents overview is not built yet). It
+flashcards and week plans; server 0.20.0; the agents overview is not built yet). It
 describes the REST layer next to the MCP endpoint so a native phone app
 (Kvali) can read and edit the graph. Implementation lands in small steps, each
 in its own PR; this file changes with them.
@@ -319,6 +319,48 @@ on the desktop meanwhile), the block stays written and the answer is 404, as a
 read would be.
 
 No deletes in v1.
+
+### Week plans (0.20)
+
+The owner builds the week's plan in the app the way plans are written by hand
+(and read by `/today`): a journal block `plan for week D/MM/YY #_week_plan`,
+under it one group per section (`#_work/dynamo`, `#_study`), and under a group
+its tasks — a line that is only `((ref))` to a task kept elsewhere, or a new
+task `TODO [#P] text`. The app only adds: nothing that exists is edited, moved
+or removed.
+
+| Call | Body → response |
+| --- | --- |
+| `GET /app/v1/plans/sections` | `{sections: [{name, used, last_used}]}` — the pages a plan may group by: every visible page whose name starts with `_`, except the meta tags and the pages under them (`_week_plan`, the agents' registry `[worklog].agent_namespace`, the worklog root tag). `used` counts the plan lines that reference it (groups, as a rule), `last_used` is the newest such plan's day (`null` if never). Most recently used first, then most used, then by name |
+| `POST /app/v1/plans` | `{id, date, groups: [Group]}` → 201 / 200 `{plan: Plan, resolved}`. A new plan at the end of `date`'s journal (created if missing), titled after that day. `id` is the plan block's uuid, minted by the app like a `client_id`. 409 if the day already has a week plan (`current`: its block) — add to it instead |
+| `POST /app/v1/plans/{uuid}/groups` | `{groups: [Group]}` → 200 `{plan, resolved}`. A group whose section the plan already has gets its items at that group's end; any other group goes at the plan's end. `{uuid}` must be a block tagged `#_week_plan` that is not itself a task (400) |
+
+```
+Group = { section: string,  // a name from /plans/sections; written as `#section` (`#[[…]]` if needed)
+          id: uuid,         // the new group block's uuid; unused when the plan has that section
+          items: [Item] }   // 1–100
+Item  = { id: uuid, ref: uuid }                                   // a line `((ref))`: a visible task
+      | { id: uuid, text: string, priority?: "A"|"B"|"C"|null }   // a new task `TODO [#P] text`
+```
+
+- **Checked before anything is written** (a bad request writes nothing): 1–30
+  groups, each section once; a section is an existing `_…` page that is not a
+  meta tag (400), and not hidden (404); a `ref` is a visible task — a block with
+  a marker (missing or hidden: 404; not a task: 400); a `text` is one line
+  without a marker of its own (the server writes `TODO`), and a text that would
+  reference a hidden page is a 404, as for other writes. Every new block needs
+  its own id (400).
+- **Idempotent through the ids.** On a retry, a block whose id already exists
+  under the same parent with the same text is skipped; elsewhere or with other
+  text → 422 `client_id_reused`. So a plan cut short by a lost connection is
+  finished by sending the same request again. A `POST /plans` whose plan block
+  exists answers 200 and writes what is missing.
+- **No duplicate tasks in a group:** a `ref` to a task the group already holds
+  (as a `((ref))` line or as the task itself), or sent twice, is skipped.
+- **Read back:** every new block must be under its parent afterwards, or the
+  answer is a 502 "retry it" (safe, see above). Each referenced task gets a
+  persisted `id::`, as after any write.
+- The answer is the plan as `/today` reads it (`plans`), from a fresh read.
 
 ### Agents
 

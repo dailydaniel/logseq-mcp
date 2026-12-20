@@ -46,6 +46,18 @@ _PLAN_DAYS_QUERY = (
     "[?b :block/page ?p] [?p :block/journal-day ?d]]"
 )
 _PLAN_DAYS_TRIED = 4
+# Pages a plan may group tasks by: every page named `_…` (meta namespaces left out later).
+_SECTION_PAGES_QUERY = (
+    '[:find ?name :where [?p :block/name ?n] [(clojure.string/starts-with? ?n "_")] '
+    "[?p :block/original-name ?name]]"
+)
+# How plans have used them: a plan's direct children and the `_…` pages they reference.
+_SECTION_USE_QUERY = (
+    f'[:find ?g ?n ?d ?pn :where [?wp :block/name "{WEEK_PLAN_TAG}"] [?plan :block/refs ?wp] '
+    "[?g :block/parent ?plan] [?g :block/refs ?t] [?t :block/name ?n] "
+    '[(clojure.string/starts-with? ?n "_")] [?plan :block/page ?p] '
+    "[?p :block/journal-day ?d] [?p :block/name ?pn]]"
+)
 SEARCH_LIMIT = 50
 SEARCH_LIMIT_MAX = 200
 QUERY_MAX = 200
@@ -480,8 +492,7 @@ class Reader:
         def under(names: set[str], root: str) -> bool:
             return any(n == root or n.startswith(root + "/") for n in names)
 
-        meta = {ns, canon_page_name(worklog.agent_namespace), WEEK_PLAN_TAG,
-                canon_page_name(worklog.root_block.lstrip("#").strip("[]"))}
+        meta = {ns} | self.meta_tags()
         tasks = []
         for raw, norm in await self._visible(raws):
             names = {
@@ -515,6 +526,13 @@ class Reader:
             t["uuid"] or "",
         ))
         return {"tasks": tasks, "resolved": await self.resolved(tasks)}
+
+    def meta_tags(self) -> set[str]:
+        """Tags that structure the graph rather than name a topic: the agents'
+        registry, the worklog root tag and the week plan tag (canonical names)."""
+        worklog = self.config.worklog or WorklogCfg()
+        return {canon_page_name(worklog.agent_namespace), WEEK_PLAN_TAG,
+                canon_page_name(worklog.root_block.lstrip("#").strip("[]"))}
 
     @staticmethod
     def _category(names: set[str], meta: set[str]) -> Optional[str]:
@@ -596,6 +614,61 @@ class Reader:
             if plans:
                 return plans
         return []
+
+    async def plan_sections(self) -> dict:
+        """The pages a week plan may group tasks by (`#_work/dynamo`, `#_study`).
+
+        Every visible page named `_…`, except the meta tags and what is under them
+        (`_week_plan`, the agents' registry, the worklog root tag). `used` counts the
+        plan lines that reference it (groups, as a rule), `last_used` is the newest
+        such plan's day. Most recently used first, then most used, then by name."""
+        bl = await self.blacklist()
+        meta = self.meta_tags()
+        names: dict[str, str] = {}
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_SECTION_PAGES_QUERY]))
+        for row in rows:
+            name = row[0] if isinstance(row, list) and row else None
+            if not isinstance(name, str) or not name.strip():
+                continue
+            c = canon_page_name(name)
+            if len(c) < 2 or not c.startswith("_") or self.is_meta(c, meta) or bl.is_page_excluded(name):
+                continue
+            names.setdefault(c, name)
+        used: dict[str, list[int]] = {}
+        rows = _rows(await self.backend.call("logseq.DB.datascriptQuery", [_SECTION_USE_QUERY]))
+        for row in rows:
+            if not (isinstance(row, list) and len(row) >= 4 and isinstance(row[1], str)
+                    and isinstance(row[2], int) and isinstance(row[3], str)):
+                continue
+            if row[1] in names and not bl.is_page_excluded(row[3]):
+                used.setdefault(row[1], []).append(row[2])
+        sections = [
+            {"name": name, "used": len(used.get(c, [])),
+             "last_used": iso_day(max(used[c])) if used.get(c) else None}
+            for c, name in names.items()
+        ]
+        sections.sort(key=lambda s: (s["name"].lower(),))
+        sections.sort(key=lambda s: (s["last_used"] or "", s["used"]), reverse=True)
+        return {"sections": sections}
+
+    @staticmethod
+    def is_meta(name: str, meta: set[str]) -> bool:
+        return any(name == m or name.startswith(m + "/") for m in meta)
+
+    async def plan(self, uuid: str) -> dict:
+        """`{plan, resolved}` for one plan block, read as `plans` reads it."""
+        out = await self.block(uuid)
+        root = out["block"]
+        page = await self.page(out["page"])
+        for plan in await self._plans_on(page):
+            if plan["uuid"].lower() == root["uuid"].lower():
+                tasks = [i["task"] for i in plan["items"]] + [
+                    i["task"] for g in plan["groups"] for i in g["items"]]
+                return {"plan": plan, "resolved": await self.resolved(tasks)}
+        # Nothing in it the app may see (yet): the plan line alone.
+        return {"plan": {"uuid": root["uuid"], "text": root["text"], "page": page["name"],
+                         "journal_day": page["journal_day"], "items": [], "groups": []},
+                "resolved": {}}
 
     async def _plans_on(self, page: dict) -> list[dict]:
         roots: list[dict] = []

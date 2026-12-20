@@ -269,6 +269,19 @@ class FakeLogseq:
         return [self.blocks[i].content for i in self.top[p.id]] if p else []
 
     def _query(self, dq: str) -> list:
+        if '[:find ?name :where [?p :block/name ?n] [(clojure.string/starts-with? ?n "_")]' in dq:
+            return [[p.name] for p in self.pages.values() if canon_page_name(p.name).startswith("_")]
+        if ":block/parent ?plan" in dq:  # plan sections: what plans' direct children reference
+            rows = set()
+            for b in self.blocks.values():
+                page = self.pages[b.page]
+                if "_week_plan" not in self._refs(b) or not page.journal_day:
+                    continue
+                for c in b.children:
+                    for n in self._refs(self.blocks[c]):
+                        if n.startswith("_"):
+                            rows.add((c, n, page.journal_day, canon_page_name(page.name)))
+            return [list(r) for r in sorted(rows)]
         if ':block/name "_week_plan"' in dq and ":find ?d" in dq:  # days with a week plan tag
             return [[d] for d in sorted({self.pages[b.page].journal_day for b in self.blocks.values()
                                          if "_week_plan" in self._refs(b) and self.pages[b.page].journal_day})]
