@@ -234,7 +234,7 @@ def test_an_edit_blocks_call_with_nothing_applied_fails_with_the_reasons(monkeyp
     from mcp_server_logseq import server
     from mcp_server_logseq.config import load_config
 
-    async def all_rejected(cfg, client, edits):
+    async def all_rejected(cfg, client, edits, stamp=None):
         return {"applied": [], "rejected": [{"uuid": "u1", "reason": "old_content does not match"}]}
 
     monkeypatch.setattr(server.w, "edit_blocks", all_rejected)

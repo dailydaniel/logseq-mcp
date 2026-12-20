@@ -137,6 +137,7 @@ full annotated example.
 | `[tasks]` | `allow_status_change` — gate for `set_task_status`; `journal_tags` — tag roots `add_journal_tasks` may add tasks under (e.g. `["_study", "_work"]`; empty = off) |
 | `[audit_log]` | `enabled` — log writes to today's journal |
 | `[worklog]` | `enabled`, `namespace`, `root_block`, `exclude`, `agent_namespace`, `agent_exclude` — the worklog channel |
+| `[memory]` | `max_pins` (default 10), `context_chars` (default 6000), `shared_page`, `notes` — agent memory, see [docs/memory.md](docs/memory.md) |
 | `[app]` | `public_url`, `tailscale_tag` (default `tag:kvali-app`) — for `kvali pair` (App API) |
 | `[queries.<name>]` | a named query: `file`/inline `query`, `register_as_tool`, … |
 
@@ -435,6 +436,18 @@ everything it creates lives under a `root_block`, `work` must come from the enum
 `task` must be an existing task block, and **the server stamps the time** (a caller
 cannot pass one, so a resumed agent can't log a remembered clock). Text starting
 with a task marker is rejected — use `create_task`.
+
+### Memory (`[worklog].enabled`)
+Durable knowledge lives on topic pages under `agent_write_prefix` — a page per
+feature or important part, its first block a short summary, the rest decisions
+with their why; the journal stays for progress. Every write tool takes
+`agent=<runtime>/<name>` (`create_task`: `author`): the server stamps
+`agent:: [[_agents/<runtime>/<name>]]` on what it writes and names the agent in the
+audit line. `write_note(..., pin=true)` pins a page on the agent's own registry
+page; at session start a hook (`GET /context/<runtime>/<name>`, same token as
+`/mcp`) gives the agent each pinned page's title and first block. The server's MCP
+instructions say when to write. Details, the hook script and harness configs:
+[docs/memory.md](docs/memory.md).
 
 ### Dynamic
 - **query_&lt;name&gt;** — each config query with `register_as_tool = true` is

@@ -682,7 +682,7 @@ def test_every_mcp_tool_that_can_write_takes_the_lock():
 def test_an_mcp_write_waits_for_a_rest_write(monkeypatch):
     ran: list[str] = []
 
-    async def fake_edit_blocks(cfg, client, edits):
+    async def fake_edit_blocks(cfg, client, edits, stamp=None):
         ran.append("mcp")
         return {"applied": [{"uuid": edits[0]["uuid"], "page": "byAgent/x"}], "rejected": []}
 

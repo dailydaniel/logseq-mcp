@@ -35,9 +35,15 @@ BLOCK_REF_RE = re.compile(
 _ID_LINE_RE = re.compile(r"^[ \t]*id::[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
+# Lines the server itself writes onto blocks: a persisted `id::`, and the
+# `agent::` signature of the agent that last wrote the block (memory.py).
+_SERVER_LINE_RE = re.compile(r"^[ \t]*(?:id|agent)::[ \t]*\S", re.IGNORECASE)
+
+
 def without_id_lines(text: str) -> str:
-    """`text` without its `id:: …` lines, for comparing a block's content."""
-    return "\n".join(line for line in (text or "").split("\n") if not _ID_LINE_RE.match(line))
+    """`text` without the lines the server adds on its own — `id:: …` and the
+    `agent:: …` signature — for comparing a block's content."""
+    return "\n".join(line for line in (text or "").split("\n") if not _SERVER_LINE_RE.match(line))
 
 
 def block_ref_uuids(text: str) -> list[str]:

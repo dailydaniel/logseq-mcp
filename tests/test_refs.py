@@ -165,7 +165,7 @@ def test_edit_blocks_answers_even_with_an_odd_item_and_persists_refs_once(monkey
     refs in all applied edits are persisted in one pass, never the edited blocks."""
     from mcp_server_logseq import server
 
-    async def fake_edit_blocks(cfg, client, edits):
+    async def fake_edit_blocks(cfg, client, edits, stamp=None):
         return {"applied": [{"uuid": A, "page": "byAgent/x"}],
                 "rejected": [{"uuid": ["bad"], "reason": "each edit needs a uuid"}]}
 
@@ -189,3 +189,13 @@ def test_edit_blocks_answers_even_with_an_odd_item_and_persists_refs_once(monkey
     ]))
     assert res["applied"] == [{"uuid": A, "page": "byAgent/x"}]
     assert seen == [[B]]
+
+
+def test_the_match_ignores_the_agent_signature_too() -> None:
+    """0.24: the server re-signs a block (`agent::`) on every write, so an edit
+    made from content read before the signature changed must still match."""
+    from mcp_server_logseq.refs import without_id_lines
+
+    current = "VAEP 26: new labels\nid:: 6a9eb940-758e-4966-a31d-f91e79c35f42\nagent:: [[_agents/claude/b]]"
+    assert without_id_lines(current) == without_id_lines("VAEP 26: new labels\nagent:: [[_agents/claude/a]]")
+    assert without_id_lines("x\nstatus:: unread") == "x\nstatus:: unread"

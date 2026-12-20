@@ -1,0 +1,34 @@
+#!/bin/sh
+# memory-hook — print an agent's Logseq memory context, for a session-start hook.
+#
+#   memory-hook [start|compact|precompact]        (default: start)
+#
+# start       who the agent is + each pinned page's title and first block
+# compact     the same, plus "save the decisions the summary holds" — run it
+#             right after the context is compacted
+# precompact  an instruction for the compaction summary (Claude Code PreCompact)
+#
+# Who:   $LOGSEQ_AGENT (<runtime>/<name>), else the longest path prefix of the
+#        working directory in the map file ($LOGSEQ_MEMORY_MAP, default
+#        ~/.config/logseq-memory/agents), one "<dir> <runtime>/<name>" per line.
+# Where: $LOGSEQ_MEMORY_URL or ~/.config/logseq-memory/url (the MCP server's
+#        base, e.g. http://100.64.0.1:8000); the bearer token from
+#        $LOGSEQ_MCP_HTTP_TOKEN or ~/.config/logseq-memory/token (chmod 600).
+#
+# It never fails a session: an unknown directory, a down server or a slow one
+# (2 s) prints nothing and exits 0.
+
+event="${1:-start}"
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/logseq-memory"
+url="${LOGSEQ_MEMORY_URL:-$(cat "$cfg/url" 2>/dev/null)}"
+token="${LOGSEQ_MCP_HTTP_TOKEN:-$(cat "${LOGSEQ_MEMORY_TOKEN_FILE:-$cfg/token}" 2>/dev/null)}"
+agent="$LOGSEQ_AGENT"
+if [ -z "$agent" ]; then
+  dir="$(pwd -P)"
+  agent=$(awk -v d="$dir" '
+    $1 !~ /^#/ && NF >= 2 && index(d "/", $1 "/") == 1 && length($1) > best { best = length($1); a = $2 }
+    END { print a }' "${LOGSEQ_MEMORY_MAP:-$cfg/agents}" 2>/dev/null)
+fi
+[ -n "$url" ] && [ -n "$token" ] && [ -n "$agent" ] || exit 0
+curl -sf -m 2 -H "Authorization: Bearer $token" "${url%/}/context/$agent?event=$event" 2>/dev/null
+exit 0

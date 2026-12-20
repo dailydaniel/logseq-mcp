@@ -35,13 +35,19 @@ async def log_write(
     action: str,
     ref: str,
     today: Optional[datetime.date] = None,
+    signer: Optional[str] = None,
 ) -> None:
+    """`signer` (`<runtime>/<name>`, already checked against the registry) names
+    the agent: `HH:MM [[_agents/<runtime>/<name>]] …`. Never `#…` — a timed
+    `#_agents/…` line is a worklog note to the app's agents overview."""
     if not (config.audit_log and config.audit_log.enabled):
         return
     try:
         now = datetime.datetime.now()
         page = await today_journal_page(client, today or now.date())
         agent = config.write.agent_write_prefix
+        if signer and config.worklog:
+            agent = f"{config.worklog.agent_namespace.strip('/')}/{signer}"
         line = f"{now:%H:%M} [[{agent}]] {action} {ref}"
         await client.call("logseq.Editor.appendBlockInPage", [page, line])
         await ensure_ids(client.call, block_ref_uuids(ref), config)

@@ -239,11 +239,15 @@ async def list_agents(config: AppConfig, client: LogseqClient) -> list[str]:
     return select_agents(rows, wl.agent_namespace, wl.agent_exclude)
 
 
+# A note under a closed task reads as more work on something already finished.
+CLOSED_MARKERS = frozenset({"DONE", "CANCELED", "CANCELLED"})
+
+
 async def _validate_task(client: LogseqClient, task: str) -> str:
     """Return the task's uuid, raising unless it is an existing task block.
 
     Existence keeps `((uuid))` from rendering as a broken ref; the marker check
-    keeps a note from being pinned to an arbitrary paragraph. Which project the
+    keeps a note from being pinned to an arbitrary paragraph, or to a closed task. Which project the
     task belongs to is deliberately NOT checked — that relation is defined by a
     hand-written dashboard query whose marker filter excludes DOING, i.e. the
     exact tasks work is logged against.
@@ -259,6 +263,11 @@ async def _validate_task(client: LogseqClient, task: str) -> str:
         raise WorklogError(
             f"block {uid} is not a task (no TODO/DOING/... marker) — a worklog "
             "note may only be attached to a task block"
+        )
+    if marker in CLOSED_MARKERS:
+        raise WorklogError(
+            f"task {uid} is {marker} — it is closed, so work is no longer logged under it. "
+            "Ask the user which task this work belongs to; don't reopen it yourself"
         )
     return uid
 

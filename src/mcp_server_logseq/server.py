@@ -11,16 +11,20 @@ from __future__ import annotations
 import datetime
 import functools
 import json
+import logging
 from typing import Annotated, Any, Callable, Literal, Optional
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
 from .blacklist import Blacklist, canon_page_name, taint_query
 from .client import LogseqClient
 from . import audit
 from . import filesearch as fs
 from . import journal_tasks as jt
+from . import memory as mem
 from . import queries as q
 from . import refs
 from . import resolve as rsv
@@ -42,14 +46,22 @@ app_config: Optional[AppConfig] = None
 _client: Optional[LogseqClient] = None
 
 mcp = FastMCP("logseq")
+log = logging.getLogger(__name__)
+
+
+def apply_instructions() -> None:
+    """Server instructions (memory usage), set once the config is loaded. The same
+    text for every agent; its first line stands alone (some clients show only it)."""
+    if mem.registry_enabled(_cfg()):
+        mcp._mcp_server.instructions = mem.instructions(_cfg())
 
 
 def _prune(value: Any) -> Any:
     """Drop what a block says by saying nothing: empty fields and a duplicate text.
 
     A normalized block carries a dozen keys, most of them null or empty on any given
-    block, and `raw_content` repeats `text` unless the block has properties or a
-    logbook. On a busy journal that was two thirds of the payload. Only block-shaped
+    block, and `raw_content` repeats `text` unless the block has a marker, user
+    properties or a logbook. On a busy journal that was two thirds of the payload. Only block-shaped
     dicts (those with a `uuid`) are pruned — a top-level `"blocks": []` still says
     "no blocks" out loud.
     """
@@ -60,7 +72,9 @@ def _prune(value: Any) -> Any:
     out = {k: _prune(v) for k, v in value.items()}
     if "uuid" in out:
         out = {k: v for k, v in out.items() if v is not None and v != [] and v != {}}
-        if "raw_content" in out and out["raw_content"] == out.get("text"):
+        # The lines the server adds on its own (`id::`, the `agent::` signature)
+        # are ignored by edits, so a raw_content that differs only by them is noise.
+        if "raw_content" in out and refs.without_id_lines(out["raw_content"]) == out.get("text"):
             del out["raw_content"]
     return out
 
@@ -395,7 +409,7 @@ async def list_pages(
 
 @tool()
 async def get_logseq_guide(
-    topic: Annotated[Optional[Literal["core", "queries", "tasks", "worklog", "setup"]], Field(description="Omit (or core) for the core guide")] = None,
+    topic: Annotated[Optional[Literal["core", "memory", "queries", "tasks", "worklog", "setup"]], Field(description="Omit (or core) for the core guide")] = None,
 ) -> dict:
     """Return the authoritative guide for querying and writing this Logseq graph.
 
@@ -529,6 +543,27 @@ async def read_block(
 # ---------------------------------------------------------------------------
 
 
+DONE_NUDGE = (
+    "Task done. Was there a decision, a correction from the user or a fact worth "
+    "keeping? Write it to its topic page (memory), not to the journal."
+)
+
+
+async def _signer(agent: Optional[str]) -> Optional[str]:
+    """The caller's checked `<runtime>/<name>`, None when unsigned — and always
+    None without a registry (`[worklog]` off), where there is no one to sign as."""
+    if not mem.registry_enabled(_cfg()):
+        return None
+    return await mem.resolve_signer(_cfg(), get_client(), agent)
+
+
+def _unsigned(res: dict, signer: Optional[str]) -> dict:
+    """While signing is optional, an unsigned write says how to sign."""
+    if signer is None and mem.registry_enabled(_cfg()):
+        res["note"] = mem.UNSIGNED_NOTE
+    return res
+
+
 @tool()
 @locked
 async def write_note(
@@ -537,15 +572,41 @@ async def write_note(
     mode: Annotated[str, Field(description="append | replace (swaps page content, keeps page properties; remove a property via set_page_properties null)")] = "append",
     properties: Annotated[Optional[dict], Field(description="Page properties (set on creation)")] = None,
     blocks: Annotated[Optional[list], Field(description="Block trees to append after `content`: each a string or {content, children: [...]}. Every top-level block gets a persisted id:: and its uuid comes back in block_uuids")] = None,
+    agent: Annotated[Optional[str], Field(description="You, as <runtime>/<name>: signs the write")] = None,
+    pin: Annotated[Optional[bool], Field(description="Memory: true pins this page into your session-start context, false unpins. Needs agent")] = None,
 ) -> dict:
-    """Create or update a page in the agent's namespace.
+    """Create or update a page in the agent's namespace; pin memory pages.
 
     `blocks` appends whole block trees (a block with its nested children) in one
     call — e.g. a flashcard: the question with the answer as its children."""
-    res = await w.write_note(_cfg(), get_client(), subpath, content, mode, properties, blocks)
-    await audit.log_write(_cfg(), get_client(), "wrote", f"[[{res['page']}]]")
+    cfg, client = _cfg(), get_client()
+    if pin is not None and not mem.registry_enabled(cfg):
+        raise ValueError("pins need the agent registry ([worklog] is off on this server)")
+    signer = await _signer(agent)
+    if pin is not None and signer is None:
+        raise ValueError("pin needs agent=<runtime>/<name> — a pin goes on your own agent page")
+    if pin is True:  # refuse before writing anything: a write then an error invites a twin
+        await mem.check_pin(cfg, client, signer, w.resolve_agent_path(cfg, subpath))
+    if pin is not None and content is None and blocks is None:
+        name = w.resolve_agent_path(cfg, subpath)
+        if not await client.call("logseq.Editor.getPage", [name]):
+            raise ValueError(f"page {name!r} does not exist — write it first, then pin it")
+        res: dict = {"page": name}
+        action = "pinned" if pin else "unpinned"
+    else:
+        res = await w.write_note(cfg, client, subpath, content, mode, properties, blocks,
+                                 mem.stamp(cfg, signer) if signer else None)
+        action = "wrote"
+    if pin is True:
+        res["pin"] = await mem.pin(cfg, client, signer, res["page"])
+    elif pin is False:
+        res["pin"] = await mem.unpin(cfg, client, signer, res["page"])
+    suffix = {"wrote": "", "pinned": "", "unpinned": ""}[action]
+    if action == "wrote" and pin is not None:
+        suffix = ", pinned" if pin else ", unpinned"
+    await audit.log_write(cfg, client, action, f"[[{res['page']}]]{suffix}", signer=signer)
     await _persist_refs(content, *_block_texts(blocks))
-    return res
+    return _unsigned(res, signer)
 
 
 @tool()
@@ -560,18 +621,21 @@ async def create_task(
     plan_page: Annotated[Optional[str], Field(description="Detailed plan page, e.g. 'byAgent/hermes/proj/plan'")] = None,
     blocks_on: Annotated[Optional[str], Field(description="UUID of a blocking/parent task block -> ((uuid))")] = None,
     on_page: Annotated[Optional[str], Field(description="Agent-namespace page to hold the task (default <agent>/tasks)")] = None,
+    author: Annotated[Optional[str], Field(description="You, as <runtime>/<name>: signs the task (`agent` is the executor)")] = None,
 ) -> dict:
     """Create a structured task. This is the ONLY way to make a task — write_note
     rejects task-marker content. The block lives in the agent namespace, carries a
     `#task` tag and a link to the executor agent, and optionally links a project,
     a detail page, and a blocking block."""
+    signer = await _signer(author)
     res = await w.create_task(
         _cfg(), get_client(), title, agent, project, marker, priority, tags,
-        plan_page, blocks_on, on_page,
+        plan_page, blocks_on, on_page, mem.stamp(_cfg(), signer) if signer else None,
     )
-    await audit.log_write(_cfg(), get_client(), "created task", f"(({res['uuid']})) on [[{res['page']}]]")
+    await audit.log_write(_cfg(), get_client(), "created task", f"(({res['uuid']})) on [[{res['page']}]]",
+                          signer=signer)
     await _persist_refs(title, f"(({blocks_on.strip('()')}))" if blocks_on else None, own=res.get("uuid"))
-    return res
+    return _unsigned(res, signer)
 
 
 @tool()
@@ -579,17 +643,20 @@ async def create_task(
 async def set_page_properties(
     subpath: Annotated[str, Field(description="Page path within the agent namespace")],
     properties: Annotated[dict, Field(description="Properties to set; value null removes one")],
+    agent: Annotated[Optional[str], Field(description="You, as <runtime>/<name>: signs the write")] = None,
 ) -> dict:
     """Set or remove properties on an agent-namespace page."""
+    signer = await _signer(agent)
     res = await w.set_page_properties(_cfg(), get_client(), subpath, properties)
-    await audit.log_write(_cfg(), get_client(), "set properties on", f"[[{res['page']}]]")
-    return res
+    await audit.log_write(_cfg(), get_client(), "set properties on", f"[[{res['page']}]]", signer=signer)
+    return _unsigned(res, signer)
 
 
 @tool()
 @locked
 async def edit_blocks(
-    edits: Annotated[list[dict], Field(description="List of {uuid, old_content, new_content}: old_content is the block's EXACT current raw_content (read it first; id:: lines are ignored), new_content replaces it whole. One edit = a one-item list")],
+    edits: Annotated[list[dict], Field(description="List of {uuid, old_content, new_content}: old_content is the block's EXACT current raw_content (read it first; id:: and agent:: lines are ignored), new_content replaces it whole. One edit = a one-item list")],
+    agent: Annotated[Optional[str], Field(description="You, as <runtime>/<name>: signs the write")] = None,
 ) -> dict:
     """Replace the content of existing blocks in the agent namespace.
 
@@ -598,7 +665,8 @@ async def edit_blocks(
     namespace) lands in `rejected` with the reason, and the others still apply —
     re-read and retry those. If none applies, the call fails with every reason.
     Task status: set_task_status."""
-    res = await w.edit_blocks(_cfg(), get_client(), edits)
+    signer = await _signer(agent)
+    res = await w.edit_blocks(_cfg(), get_client(), edits, mem.stamp(_cfg(), signer) if signer else None)
     if not res["applied"]:
         reasons = "; ".join(f"{r.get('uuid')}: {r.get('reason')}" for r in res["rejected"])
         raise ValueError(f"no edit applied — {reasons}")
@@ -606,12 +674,13 @@ async def edit_blocks(
         n = len(res["applied"])
         pages = sorted({a["page"] for a in res["applied"]})
         links = ", ".join(f"[[{p}]]" for p in pages)
-        await audit.log_write(_cfg(), get_client(), f"edited {n} block{'s' if n > 1 else ''} on", links)
+        await audit.log_write(_cfg(), get_client(), f"edited {n} block{'s' if n > 1 else ''} on", links,
+                              signer=signer)
         applied = {a["uuid"] for a in res["applied"]}
         texts = [e.get("new_content") for e in edits
                  if isinstance(e, dict) and isinstance(e.get("uuid"), str) and e["uuid"] in applied]
         await _persist_refs(*texts, own=applied)
-    return res
+    return _unsigned(res, signer)
 
 
 @tool()
@@ -619,11 +688,15 @@ async def edit_blocks(
 async def set_task_status(
     uuid: Annotated[str, Field(description="Task block UUID")],
     status: Annotated[str, Field(description="New marker, e.g. TODO/DOING/DONE")],
+    agent: Annotated[Optional[str], Field(description="You, as <runtime>/<name>: signs the write")] = None,
 ) -> dict:
     """Change only a task block's status marker (text untouched)."""
+    signer = await _signer(agent)
     res = await w.set_task_status(_cfg(), get_client(), uuid, status)
-    await audit.log_write(_cfg(), get_client(), "moved task", f"(({uuid})) to {res['new_status']}")
-    return res
+    await audit.log_write(_cfg(), get_client(), "moved task", f"(({uuid})) to {res['new_status']}", signer=signer)
+    if res["new_status"] == "DONE":
+        res["memory"] = DONE_NUDGE
+    return _unsigned(res, signer)
 
 
 @tool()
@@ -631,22 +704,24 @@ async def set_task_status(
 async def add_journal_tasks(
     parent: Annotated[str, Field(description="UUID of the journal block to add under: a category header (#_study, #_work/dynamo) or a ((ref)) to a bigger task in the weekly plan")],
     tasks: Annotated[list, Field(description="Tasks in order: each a title string or {title, priority?: A|B|C, page?: page name} -> `TODO [#P] [[page]] title`")],
+    agent: Annotated[Optional[str], Field(description="You, as <runtime>/<name>: signs the write")] = None,
 ) -> dict:
     """Add new TODO tasks to the user's journal, under an existing block.
 
     Only a list the user approved in this conversation, word for word. Append-only;
     an exact duplicate under the same tag comes back in `duplicates`; `added` holds
     the new uuids. Agent tasks: create_task (guide topic `tasks`)."""
+    signer = await _signer(agent)
     res = await jt.add_journal_tasks(_cfg(), get_client(), parent, tasks)
     if res["added"]:
         n = len(res["added"])
         await audit.log_write(
             _cfg(), get_client(), f"added {n} task{'s' if n > 1 else ''} under",
-            f"(({res['parent']})) on [[{res['page']}]]",
+            f"(({res['parent']})) on [[{res['page']}]]", signer=signer,
         )
         await _persist_refs(*(t if isinstance(t, str) else (t.get("title") if isinstance(t, dict) else None)
                               for t in tasks))
-    return res
+    return _unsigned(res, signer)
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +756,37 @@ async def add_journal_note(
     res = await wl.add_journal_note(_cfg(), get_client(), text, work, agent, task)
     await _persist_refs(text)
     return res
+
+
+# ---------------------------------------------------------------------------
+# Memory context for session-start hooks (HTTP, same bearer token as /mcp)
+# ---------------------------------------------------------------------------
+
+_EVENTS = (None, "start", "compact", "precompact")
+
+
+@mcp.custom_route("/context/{runtime}/{name}", methods=["GET"])
+async def context_route(request: Request) -> PlainTextResponse:
+    """What a hook injects into an agent's context: `?event=` start (default),
+    compact (after compaction) or precompact (an instruction for the summary).
+    404 for an agent that is not registered; a hook prints nothing on an error."""
+    event = request.query_params.get("event")
+    if event not in _EVENTS:
+        return PlainTextResponse(f"event must be one of start, compact, precompact\n", status_code=400)
+    cfg = _cfg()
+    if not mem.registry_enabled(cfg):
+        return PlainTextResponse("memory needs [worklog]\n", status_code=404)
+    who = f"{request.path_params['runtime']}/{request.path_params['name']}"
+    try:
+        signer = await mem.resolve_signer(cfg, get_client(), who)
+    except mem.MemoryError:
+        return PlainTextResponse("unknown agent\n", status_code=404)
+    try:
+        text = await mem.context(cfg, get_client(), signer, await _loaded_blacklist(), event)
+    except Exception:  # Logseq down, a bad answer: the hook stays silent
+        log.exception("memory context for %s failed", who)
+        return PlainTextResponse("", status_code=503)
+    return PlainTextResponse(text)
 
 
 # ---------------------------------------------------------------------------

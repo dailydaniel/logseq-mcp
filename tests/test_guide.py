@@ -50,13 +50,13 @@ def test_the_core_names_every_topic_and_leaves_them_out() -> None:
 
 
 def test_each_topic_is_one_part_of_the_whole_guide() -> None:
-    for t in ("queries", "tasks", "worklog"):
+    for t in ("memory", "queries", "tasks", "worklog"):
         part = render_guide("byAgent", t)
         assert part and part in GUIDE.replace("{prefix}", "byAgent")
 
 
 def test_an_unknown_topic_names_the_real_ones() -> None:
-    with pytest.raises(ValueError, match="queries, tasks, worklog, setup"):
+    with pytest.raises(ValueError, match="memory, queries, tasks, worklog, setup"):
         render_guide("byAgent", "memory-palace")
 
 

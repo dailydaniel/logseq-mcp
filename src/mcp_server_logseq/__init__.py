@@ -207,6 +207,7 @@ def main() -> None:
     except ConfigError as exc:
         parser.error(str(exc))
     server.register_dynamic_tools()
+    server.apply_instructions()
 
     if args.transport == "streamable-http":
         _run_streamable_http(args.host, args.port, args.http_token, rest)

@@ -8,6 +8,7 @@ only the leading marker.
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid as uuidlib
 from typing import Any, Optional
 
@@ -104,16 +105,22 @@ def _count_blocks(trees: list[dict]) -> int:
     return sum(1 + _count_blocks(t["children"]) for t in trees)
 
 
-def _to_batch(trees: list[dict], ids: Optional[list[str]] = None) -> list[dict]:
+def _to_batch(trees: list[dict], ids: Optional[list[str]] = None, stamp: Optional[str] = None) -> list[dict]:
     """Normalized trees -> the shape logseq.Editor.insertBatchBlock takes.
 
     `ids`, when given, become the top-level blocks' uuids (with keepUUID) and are
-    written as `id::`, so the uuid survives a re-index."""
+    written as `id::`, so the uuid survives a re-index. `stamp` signs the
+    top-level blocks (`agent::`); children belong to their parent's signature."""
     out = []
     for i, t in enumerate(trees):
         item: dict[str, Any] = {"content": t["content"]}
+        props: dict[str, Any] = {}
         if ids is not None:
-            item["properties"] = {"id": ids[i]}
+            props["id"] = ids[i]
+        if stamp:
+            props["agent"] = stamp
+        if props:
+            item["properties"] = props
         if t["children"]:
             item["children"] = _to_batch(t["children"])
         out.append(item)
@@ -128,7 +135,10 @@ async def write_note(
     mode: str = "append",
     properties: Optional[dict] = None,
     blocks: Optional[list] = None,
+    stamp: Optional[str] = None,
 ) -> dict:
+    """`stamp`: the writer's `agent::` value (memory.stamp), set on every block
+    written at the top level; None writes unsigned."""
     if mode not in ("append", "replace"):
         raise WriteError("mode must be 'append' or 'replace'")
     if content and parse_marker(content)[0] is not None:
@@ -164,6 +174,11 @@ async def write_note(
         if isinstance(block, dict):
             appended_uuid = block.get("uuid")
 
+    # A content block that will hold the preserved page properties (below) is the
+    # page's properties block: signing it would add `agent::` to the page itself.
+    if stamp and appended_uuid and not preserved:
+        await client.call("logseq.Editor.upsertBlockProperty", [appended_uuid, "agent", stamp])
+
     # Re-attach preserved page properties to the new first block (mode="replace").
     # The holder is created before any block trees, so it stays the page's first block.
     holder_uuid = None
@@ -196,7 +211,7 @@ async def write_note(
             raise WriteError(f"could not find or create a block to insert after on {name!r}")
         await client.call(
             "logseq.Editor.insertBatchBlock",
-            [anchor, _to_batch(trees, block_uuids), {"sibling": True, "keepUUID": True}],
+            [anchor, _to_batch(trees, block_uuids, stamp), {"sibling": True, "keepUUID": True}],
         )
         if placeholder:
             await client.call("logseq.Editor.removeBlock", [placeholder])
@@ -269,6 +284,7 @@ async def create_task(
     plan_page: Optional[str] = None,
     blocks_on: Optional[str] = None,
     on_page: Optional[str] = None,
+    stamp: Optional[str] = None,
 ) -> dict:
     """Create a structured task block inside the agent namespace.
 
@@ -301,6 +317,8 @@ async def create_task(
     await _ensure_page(client, page, None, create_first_block=False)
     block = await client.call("logseq.Editor.appendBlockInPage", [page, content])
     uuid = block.get("uuid") if isinstance(block, dict) else None
+    if stamp and uuid:
+        await client.call("logseq.Editor.upsertBlockProperty", [uuid, "agent", stamp])
     return {"page": page, "uuid": uuid, "marker": marker, "content": content}
 
 
@@ -379,12 +397,21 @@ async def assert_block_in_agent_ns(
     )
 
 
+_ID_VALUE_RE = re.compile(r"^[ \t]*id::[ \t]*(\S+)", re.IGNORECASE | re.MULTILINE)
+
+
+def _id_value(content: str) -> Optional[str]:
+    m = _ID_VALUE_RE.search(content or "")
+    return m.group(1) if m else None
+
+
 async def edit_block(
     config: AppConfig,
     client: LogseqClient,
     uuid: str,
     old_content: str,
     new_content: str,
+    stamp: Optional[str] = None,
 ) -> dict:
     """Replace a block's whole content, confined to the agent namespace.
 
@@ -415,6 +442,13 @@ async def edit_block(
         )
 
     await client.call("logseq.Editor.updateBlock", [uuid, new_content])
+    # Reads hide `id::` (it differs from text only by server lines), so a caller
+    # rarely sends it back: keep the persisted id, or refs break on a re-index.
+    kept_id = _id_value(current)
+    if kept_id and _id_value(new_content) is None:
+        await client.call("logseq.Editor.upsertBlockProperty", [uuid, "id", kept_id])
+    if stamp:  # the last writer signs; the match and read-back ignore the line
+        await client.call("logseq.Editor.upsertBlockProperty", [uuid, "agent", stamp])
     return {
         "uuid": uuid,
         "page": page_name,
@@ -424,7 +458,7 @@ async def edit_block(
 
 
 async def edit_blocks(
-    config: AppConfig, client: LogseqClient, edits: list
+    config: AppConfig, client: LogseqClient, edits: list, stamp: Optional[str] = None
 ) -> dict:
     """Apply many edit_block edits in one call, each with edit_block's own checks.
 
@@ -447,7 +481,7 @@ async def edit_blocks(
             continue
         try:
             res = await edit_block(
-                config, client, uuid, item.get("old_content"), item.get("new_content")
+                config, client, uuid, item.get("old_content"), item.get("new_content"), stamp
             )
         except WriteError as exc:
             rejected.append({"uuid": uuid, "reason": str(exc)})
