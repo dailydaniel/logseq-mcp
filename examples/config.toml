@@ -70,10 +70,14 @@ agent_exclude = []
 # tagged `tag`; a new one is titled `title` ({d} {dd} {m} {mm} {yy} {yyyy}) then
 # #tag; its groups are pages whose name starts with section_prefix. Keep `tag` the
 # same as the tag your [queries.week_plan] looks for.
+# Without [queries.week_plan] the app shows a default plan instead: "now" (DOING/NOW,
+# unless [queries.now] is set) and "soon" — tasks dated within soon_days or overdue,
+# and tasks written in the journal in the last soon_days days.
 # [plans]
 # tag = "_week_plan"
 # title = "plan for week {d}/{mm}/{yy}"
 # section_prefix = "_"
+# soon_days = 7
 
 # Cards in the app: decks under this namespace are titled without it.
 # [cards]

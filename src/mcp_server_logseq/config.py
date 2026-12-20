@@ -164,12 +164,17 @@ class PlansCfg(_Section):
 
     A plan is a journal block tagged `tag`; the app titles a new one with `title`, where
     `{d}` `{dd}` `{m}` `{mm}` `{yy}` `{yyyy}` are the plan day's parts (`{dd}`, `{mm}`
-    zero-padded), then the tag. Its groups are pages named `section_prefix…`."""
+    zero-padded), then the tag. Its groups are pages named `section_prefix…`.
+
+    Without the `week_plan` query the app shows the default plan instead (0.27): "now"
+    (DOING/NOW, unless the `now` query is configured) and "soon" — open tasks dated within
+    `soon_days` (or overdue) and tasks written in the journal in the last `soon_days` days."""
 
     # Must match the tag the user's own [queries.week_plan] looks for.
     tag: str = Field(default="_week_plan", min_length=1, pattern=r"^[\w.-]+(/[\w.-]+)*$")
     title: str = Field(default="plan for week {d}/{mm}/{yy}", min_length=1)
     section_prefix: str = Field(default="_", min_length=1, pattern=r"^[\w.-]+$")  # what a `#tag` is made of (normalize.py)
+    soon_days: int = Field(default=7, ge=1, le=60)
 
     @model_validator(mode="after")
     def _known_fields(self) -> "PlansCfg":

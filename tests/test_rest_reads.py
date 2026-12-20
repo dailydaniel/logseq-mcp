@@ -418,8 +418,10 @@ def test_a_hidden_plan_day_or_no_query_means_no_plans(plan_api, config) -> None:
 def test_today_without_a_journal_or_queries(api, config) -> None:
     config.queries = {}
     _, body = get(api, "/app/v1/today", date="2026-01-03")
-    assert body["journal"] is None and body["week_plan"] == [] and body["now"] == []
-    assert body["plans"] == []
+    assert body["journal"] is None and body["week_plan"] == [] and body["plans"] == []
+    # 0.27: the default plan — DOING/NOW tasks, and what is coming up soon
+    assert [t["text"] for t in body["now"]] == ["Plan the day #plan"]
+    assert "soon" in body
 
 
 def test_today_defaults_to_the_server_date(api) -> None:
