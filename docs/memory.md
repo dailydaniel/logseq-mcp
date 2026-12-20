@@ -50,7 +50,8 @@ Two channels, both from the server:
    `[memory].shared_page` names a page of notes for all agents (added to only after
    the user says yes).
 2. **`GET /context/<runtime>/<name>?event=start|compact|precompact`** on the MCP
-   port, behind the same bearer token: who the agent is, then every pinned page as
+   port, behind the same bearer token: who the agent is, then the shared page
+   (`[memory].shared_page`, for every agent, no pin needed) and every pinned page as
    `[[title]]: first block`, with the names of its direct subpages, within
    `[memory].context_chars` (default 6000). `compact` adds "save the decisions the
    summary holds"; `precompact` returns an instruction for the compaction summary.
@@ -64,8 +65,9 @@ asks which task the work belongs to.
 
 ## The hook
 
-[`examples/hooks/memory-hook`](../examples/hooks/memory-hook) is one POSIX script
-for every harness: `memory-hook start|compact|precompact` prints the context and
+[`memory-hook`](../src/mcp_server_logseq/memory-hook) is one POSIX script for
+every harness, served whole by `get_logseq_guide(topic="setup")` together with the
+install steps — so a session told "set yourself up" installs it, in any harness: `memory-hook start|compact|precompact` prints the context and
 never fails the session (2 s timeout, nothing printed on any error). It finds the
 agent in `$LOGSEQ_AGENT`, else by the working directory in
 `~/.config/logseq-memory/agents` (`<dir> <runtime>/<name>` per line, longest

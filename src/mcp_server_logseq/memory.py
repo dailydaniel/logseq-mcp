@@ -23,6 +23,7 @@ and the session-start context lists each pinned page with its first block.
 from __future__ import annotations
 
 import re
+from importlib import resources
 from typing import Any, Optional
 
 from . import worklog as wl
@@ -249,22 +250,27 @@ async def _subpages(client: LogseqClient, page: str, bl: Blacklist) -> list[str]
 async def context(
     config: AppConfig, client: LogseqClient, signer: str, bl: Blacklist, event: Optional[str] = None
 ) -> str:
-    """The text a hook injects for `signer`: who it is, then each pinned page with
-    its first block (and the names of its direct subpages), within a budget."""
+    """The text a hook injects for `signer`: who it is, then the shared page
+    (`[memory].shared_page`, every agent gets it without a pin) and each pinned page
+    with its first block (and the names of its direct subpages), within a budget."""
     if event == "precompact":
         return PRECOMPACT
     page = agent_page(config, signer)
     lines = [f"Logseq memory — you are {signer} (agent page [[{page}]])."]
     if event == "compact":
         lines.append(AFTER_COMPACT)
-    linked = [{"page": p} for p in _unique_pages(await pins(config, client, signer))]
-    if not linked:
+    shared = config.memory.shared_page.strip()
+    pinned = [p for p in _unique_pages(await pins(config, client, signer))
+              if canon_page_name(p) != canon_page_name(shared)]
+    linked = [{"page": p} for p in ([shared] if shared else []) + pinned]
+    if not pinned:
         lines.append(
             "Nothing is pinned for you yet. When you start a topic page, pin it: "
             "write_note(..., pin=true)."
         )
+    if not linked:
         return "\n".join(lines) + "\n"
-    lines.append("Pinned pages — title: first block (read_page for the rest):")
+    lines.append("Pages for you — title: first block (read_page for the rest):")
     budget = config.memory.context_chars
     used = sum(len(x) + 1 for x in lines)
     shown = 0
@@ -284,6 +290,22 @@ async def context(
         used += len(entry) + 1
         shown += 1
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Setup: how an agent installs the session-start hook (guide topic `setup`)
+# ---------------------------------------------------------------------------
+
+
+def setup() -> dict:
+    """The memory part of `get_logseq_guide(topic="setup")`: the steps, and the
+    hook script itself (package data, the one copy there is), so an agent in any
+    harness can install it without fetching anything."""
+    pkg = resources.files(__package__)
+    return {
+        "how_to": pkg.joinpath("memory_setup.md").read_text(encoding="utf-8"),
+        "hook_script": pkg.joinpath("memory-hook").read_text(encoding="utf-8"),
+    }
 
 
 # ---------------------------------------------------------------------------

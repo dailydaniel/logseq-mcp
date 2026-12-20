@@ -349,3 +349,90 @@ def test_without_a_registry_signing_is_ignored_and_pins_are_refused(graph, monke
     assert "note" not in res and "agent" not in graph.pages["byagent/n"]["blocks"][-1]["properties"]
     with pytest.raises(ValueError, match="registry"):
         run(server.write_note("n", agent="claude/alpha", pin=True))
+
+
+# --- setup topic (0.26): the hook install travels with the server ---------
+
+
+def test_the_setup_topic_carries_the_memory_hook(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(server, "app_config", _cfg(tmp_path))
+    res = run(server.get_logseq_guide("setup"))
+    assert "## Logseq worklog" in res["template"] and "memory.how_to" in res["how_to"]
+    mem_part = res["memory"]
+    assert mem_part["hook_script"].startswith("#!/bin/sh") and "/context/$agent?event=$event" in mem_part["hook_script"]
+    how = mem_part["how_to"]
+    for needle in ("~/.config/logseq-memory/agents", "only after their yes", "Never print it",
+                   '"PreCompact"', "[[hooks.SessionStart]]", "Logseq memory — you are"):
+        assert needle in how, needle
+
+
+def test_the_packaged_hook_is_valid_sh() -> None:
+    import shutil
+    import subprocess
+
+    script = mem.setup()["hook_script"]
+    sh = shutil.which("sh")
+    assert sh and subprocess.run([sh, "-n"], input=script.encode(), check=False).returncode == 0
+
+
+def test_the_hook_picks_the_agent_by_folder(tmp_path) -> None:
+    """The real script, with a fake curl that prints the URL it was given."""
+    import os
+    import subprocess
+
+    script = tmp_path / "memory-hook"
+    script.write_text(mem.setup()["hook_script"])
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text('#!/bin/sh\nfor a; do last="$a"; done\necho "$last"\n')
+    (bin_dir / "curl").chmod(0o755)
+    spaced = tmp_path / "My Projects" / "foo"
+    spaced.mkdir(parents=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    real = lambda p: os.path.realpath(p)  # what `pwd -P` prints (macOS: /private/var/...)
+    (tmp_path / "agents").write_text(
+        f"# map\n{real(proj)} claude/old\n{real(proj)} claude/new\n{real(tmp_path / 'My Projects')} claude/spaced\n"
+    )
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "LOGSEQ_MEMORY_URL": "http://h:8000/",
+           "LOGSEQ_MCP_HTTP_TOKEN": "t", "LOGSEQ_MEMORY_MAP": str(tmp_path / "agents"), "HOME": str(tmp_path)}
+
+    def hook(cwd, *args):
+        return subprocess.run(["sh", str(script), *args], cwd=cwd, env=env, capture_output=True, text=True)
+
+    assert hook(proj).stdout.strip() == "http://h:8000/context/claude/new?event=start"
+    assert hook(spaced, "compact").stdout.strip() == "http://h:8000/context/claude/spaced?event=compact"
+    out = hook(tmp_path)
+    assert out.stdout == "" and out.returncode == 0
+
+
+# --- the shared page reaches every agent without a pin (0.26) ------------
+
+
+def _with_shared(graph, monkeypatch):
+    monkeypatch.setattr(server.app_config.memory, "shared_page", "byAgent/shared")
+    graph.page("byAgent/shared", "Notes for every agent: answer in Russian.", "details")
+
+
+def test_the_shared_page_comes_first_without_a_pin(graph, monkeypatch) -> None:
+    _with_shared(graph, monkeypatch)
+    text = run(mem.context(server.app_config, graph, "claude/beta", Blacklist([])))
+    assert "- [[byAgent/shared]]: Notes for every agent: answer in Russian." in text
+    assert "Nothing is pinned for you yet" in text and "details" not in text
+
+
+def test_a_pinned_shared_page_shows_once_and_first(graph, monkeypatch) -> None:
+    _with_shared(graph, monkeypatch)
+    graph.page("byAgent/topic", "a topic")
+    graph.pages["_agents/claude/alpha"]["blocks"].append(graph._block("[[byAgent/topic]]"))
+    graph.pages["_agents/claude/alpha"]["blocks"].append(graph._block("[[byAgent/shared]]"))
+    text = run(mem.context(server.app_config, graph, "claude/alpha", Blacklist([])))
+    assert text.count("[[byAgent/shared]]") == 1
+    assert text.index("[[byAgent/shared]]") < text.index("[[byAgent/topic]]")
+    assert "Nothing is pinned" not in text
+
+
+def test_a_hidden_or_missing_shared_page_is_left_out(graph, monkeypatch) -> None:
+    monkeypatch.setattr(server.app_config.memory, "shared_page", "byAgent/nowhere")
+    text = run(mem.context(server.app_config, graph, "claude/beta", Blacklist([])))
+    assert "nowhere" not in text and "Nothing is pinned" in text
