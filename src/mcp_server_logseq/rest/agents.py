@@ -38,14 +38,21 @@ RHYTHM_MIN_LINES = 5
 RECENT_DAYS = 7
 DAYS_DEFAULT = 7
 DAYS_MAX = 31
+# An agent with no line in the window: older days with a timed line that mentions it are
+# read newest first, this many per round, at most this many rounds (a mention or a hidden
+# line on a day is no line, so the newest such day may not hold its last word).
+WALK_STEP = 3
+WALK_ROUNDS = 4
 
 # `17:50 #_agents/claude/bot text` or `17:50 #[[_agents/claude/a b]] text`.
 _LINE_RE = re.compile(r"^(\d{1,2}):(\d{2})\s+#(?:\[\[([^\[\]]+)\]\]|([^\s\[\]#,]+))(?:\s+|$)")
 _ANCHOR_RE = re.compile(r"^\(\(([0-9a-fA-F-]{36})\)\)$")
-_TAG_LINE_RE = re.compile(r"^#(?:\[\[([^\[\]]+)\]\]|(\S+))$")
+# A project group line: `#_work/acme`, `#[[_work/acme]]`, or `#_work/my proj` as the worklog
+# writes a slug with a space (no brackets).
+_TAG_LINE_RE = re.compile(r"^#(?:\[\[([^\[\]]+)\]\]|([^\s\[\]#][^\[\]#]*?))\s*$")
 _TIMED = _edn_dumps(r"^\d{1,2}:\d{2}\s+#")
 _LINE_PULL = (
-    "[:block/uuid :block/content "
+    "[:db/id :block/uuid :block/content "
     "{:block/page [:block/name :block/journal-day :block/original-name]} "
     "{:block/parent [:block/content {:block/parent [:block/content]}]}]"
 )
@@ -103,6 +110,8 @@ class Agents:
                 continue
             props = props if isinstance(props, dict) else {}
             status = next(iter(_str_list(_prop(props, "status"))), None)
+            if status and (bl.is_page_excluded(status) or bl.leaks(status)):
+                status = None  # `status:: [[hidden page]]` must not name it
             out[key] = {"id": agent_id, "status": status, "projects": self._projects(props, bl)}
         return out
 
@@ -126,28 +135,33 @@ class Agents:
 
     # -- lines -------------------------------------------------------------------
 
-    async def _last_days(self) -> dict[str, int]:
-        """Agent page (canonical) → the newest journal day with a timed line that
-        references it. Only a hint for which older day to read."""
+    async def _older_days(self, before: int) -> dict[str, list[int]]:
+        """Agent page (canonical) → the journal days before `before` with a timed line that
+        references it, newest first. Candidates only: such a line may be a mention or hidden."""
         dq = (
-            "[:find ?an (max ?d) :where [?a :block/name ?an] "
+            "[:find ?an ?d :where [?a :block/name ?an] "
             f"[(clojure.string/starts-with? ?an {_edn_dumps(self.ns + '/')})] [?b :block/refs ?a] "
-            f"[?b :block/content ?c] [(re-pattern {_TIMED}) ?re] [(re-find ?re ?c)] "
-            "[?b :block/page ?p] [?p :block/journal-day ?d]]"
+            f"[?b :block/page ?p] [?p :block/journal-day ?d] [(< ?d {before})] "
+            f"[?b :block/content ?c] [(re-pattern {_TIMED}) ?re] [(re-find ?re ?c)]]"
         )
         rows = _rows(await self.reader.backend.call("logseq.DB.datascriptQuery", [dq]))
-        return {canon_page_name(r[0]): r[1] for r in rows
-                if isinstance(r, list) and len(r) >= 2 and isinstance(r[0], str) and isinstance(r[1], int)}
+        out: dict[str, set[int]] = {}
+        for r in rows:
+            if isinstance(r, list) and len(r) >= 2 and isinstance(r[0], str) and isinstance(r[1], int):
+                out.setdefault(canon_page_name(r[0]), set()).add(r[1])
+        return {k: sorted(v, reverse=True) for k, v in out.items()}
 
     async def _lines(self, days: set[int], agents: dict[str, dict]) -> dict[str, list[dict]]:
         """canonical agent id → its visible lines on these journal days, newest first."""
         if not days:
             return {}
         dset = "#{" + " ".join(str(d) for d in sorted(days)) + "}"
+        # The days first: a handful of journal pages, then their blocks, then the agent refs —
+        # not every block that ever referenced an agent.
         dq = (
-            f"[:find (pull ?b {_LINE_PULL}) :where [?a :block/name ?an] "
-            f"[(clojure.string/starts-with? ?an {_edn_dumps(self.ns + '/')})] [?b :block/refs ?a] "
-            f"[?b :block/page ?p] [?p :block/journal-day ?d] [(contains? {dset} ?d)]]"
+            f"[:find (pull ?b {_LINE_PULL}) :where [?p :block/journal-day ?d] [(contains? {dset} ?d)] "
+            "[?b :block/page ?p] [?b :block/refs ?a] [?a :block/name ?an] "
+            f"[(clojure.string/starts-with? ?an {_edn_dumps(self.ns + '/')})]]"
         )
         raws = q.flatten_pull_rows(_rows(await self.reader.backend.call("logseq.DB.datascriptQuery", [dq])))
         out: dict[str, list[dict]] = {}
@@ -161,7 +175,8 @@ class Agents:
                 seen.add(line["uuid"])
                 out.setdefault(key, []).append(line)
         for lines in out.values():
-            lines.sort(key=lambda n: (n["date"], n["time"], n["uuid"]), reverse=True)
+            # Same minute: the later block (higher entity id) is the later line.
+            lines.sort(key=lambda n: (n["date"], n["time"], n["order"], n["uuid"]), reverse=True)
         return out
 
     def _line(self, raw: dict, norm: dict) -> Optional[dict]:
@@ -183,6 +198,7 @@ class Agents:
         return {
             "agent": signer[len(self.ns) + 1:],
             "uuid": raw.get("uuid"),
+            "order": raw.get("id") if isinstance(raw.get("id"), int) else 0,
             "date": date,
             "time": f"{int(m.group(1)):02d}:{m.group(2)}",
             "work": self._group_project(first_line(group.get("content") or "")),
@@ -208,22 +224,31 @@ class Agents:
             agents = {only: agents[only]}
         today = self._today()
         days = {_day_int(today - datetime.timedelta(days=i)) for i in range(window)}
-        start = min(days)
-        # An agent quiet for longer than the window: read its newest day too, for `last_note`.
-        last = await self._last_days()
-        for key in agents:
-            d = last.get(canon_page_name(f"{self.ns}/{key}"))
-            if d is not None and d < start:
-                days.add(d)
-        return agents, await self._lines(days, agents), today
+        lines = await self._lines(days, agents)
+        # An agent quiet for longer than the window still shows its last word: walk back
+        # over older days that mention it until one holds a visible line it signed.
+        quiet = [key for key in agents if not lines.get(key)]
+        if quiet:
+            older = await self._older_days(min(days))
+            todo = {key: older.get(canon_page_name(f"{self.ns}/{key}"), []) for key in quiet}
+            for _ in range(WALK_ROUNDS):
+                todo = {key: ds for key, ds in todo.items() if ds and not lines.get(key)}
+                if not todo:
+                    break
+                batch = {d for ds in todo.values() for d in ds[:WALK_STEP]}
+                todo = {key: ds[WALK_STEP:] for key, ds in todo.items()}
+                found = await self._lines(batch, {key: agents[key] for key in todo})
+                for key, found_lines in found.items():
+                    lines.setdefault(key, []).extend(found_lines)
+        return agents, lines, today
 
     def _summary(self, agent: dict, lines: list[dict], today: datetime.date) -> dict:
         rhythm_from = (today - datetime.timedelta(days=RHYTHM_DAYS - 1)).isoformat()
         recent_from = (today - datetime.timedelta(days=RECENT_DAYS - 1)).isoformat()
         latest = lines[0] if lines else None
         projects = list(agent["projects"])
-        known = {canon_page_name(p) for p in projects}
-        for line in lines:  # where the agent actually logged, newest first
+        known = {canon_page_name(p) for p in projects} | {canon_page_name(e) for e in self.worklog.exclude}
+        for line in lines:  # where the agent actually logged, newest first (not excluded projects)
             if line["work"] and canon_page_name(line["work"]) not in known:
                 known.add(canon_page_name(line["work"]))
                 projects.append(line["work"])
@@ -243,7 +268,7 @@ class Agents:
             return None
         stamps = sorted(datetime.datetime.fromisoformat(f"{n['date']}T{n['time']}") for n in lines)
         gaps = [(b - a).total_seconds() / 60 for a, b in zip(stamps, stamps[1:])]
-        return round(statistics.median(gaps))
+        return max(1, round(statistics.median(gaps)))  # a burst in one minute is "every minute", not unknown
 
     async def overview(self) -> dict:
         """`{agents, resolved}`: every agent, the latest writer first, the silent ones last."""

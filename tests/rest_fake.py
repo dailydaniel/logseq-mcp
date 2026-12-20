@@ -277,16 +277,17 @@ class FakeLogseq:
             return [[canon_page_name(p.name), p.name, p.properties or "none"] for p in self.pages.values()
                     if p.file and canon_page_name(p.name).startswith(m.group(1))]
         m = re.search(r'\(clojure\.string/starts-with\? \?an "([^"]+)"\)\]', dq)
-        if m and "(max ?d)" in dq:  # the newest day with a timed line, per agent page
-            last: dict[str, int] = {}
+        if m and "[:find ?an ?d :where" in dq:  # older days with a timed line, per agent page
+            before = int(re.search(r"\(< \?d (\d+)\)", dq).group(1))
+            pairs: set[tuple[str, int]] = set()
             for b in self.blocks.values():
                 day = self.pages[b.page].journal_day
-                if not day or not re.match(r"^\d{1,2}:\d{2}\s+#", b.content):
+                if not day or day >= before or not re.match(r"^\d{1,2}:\d{2}\s+#", b.content):
                     continue
                 for n in self._refs(b):
                     if n.startswith(m.group(1)):
-                        last[n] = max(day, last.get(n, 0))
-            return [[n, d] for n, d in last.items()]
+                        pairs.add((n, day))
+            return [[n, d] for n, d in sorted(pairs)]
         if m and ":block/parent [:block/content" in dq:  # agents' lines on some days
             days = {int(d) for d in re.findall(r"\d{8}", dq.split("contains? #{", 1)[1].split("}", 1)[0])}
             rows = []
@@ -297,6 +298,7 @@ class FakeLogseq:
                     continue
                 pulled = self._pulled(b)
                 pulled.pop("marker", None)
+                pulled["id"] = b.id  # :db/id — later blocks have higher ids
                 parent = self.blocks.get(b.parent)
                 if parent is not None:
                     pulled["parent"] = {"content": parent.content}

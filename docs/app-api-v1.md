@@ -381,9 +381,10 @@ Read-only: what each agent is and what it wrote. Nothing here manages agents.
 - **Registry:** the agent pages, as `list_agents` reads them — exactly
   `<runtime>/<name>` below `[worklog].agent_namespace` (default `_agents`),
   with a file, minus `agent_exclude`. A blacklisted agent page is no agent.
-  `status` is the page's `status::` (`null` if empty); `projects` are the
-  worklog projects its `tags::` name (`_work/acme` → `acme`), then the other
-  projects it logged to in the days read, newest first.
+  `status` is the page's `status::` (`null` if empty or if it names a hidden
+  page); `projects` are the worklog projects its `tags::` name (`_work/acme` →
+  `acme`), then the other projects it logged to in the days read, newest first
+  (`[worklog].exclude` applies to both).
 - **Lines:** journal blocks signed the way `add_journal_note` writes them —
   `HH:MM #_agents/<runtime>/<name> text` (or `#[[…]]`), under the project group
   `#_work/<slug>` and, for a task, a `((task))` anchor. A line written by hand
@@ -392,12 +393,14 @@ Read-only: what each agent is and what it wrote. Nothing here manages agents.
   the enclosing project group (`null` outside one); `task` is the anchor's
   task, `null` when the anchor's block is hidden or gone. Hidden lines
   (blacklisted page, tainted block) are left out.
-- `last_note` is the newest line: from the last 14 days, else from the newest
-  day with a timed line referencing the agent (an agent quiet for weeks still
-  shows its last word).
+- `last_note` is the newest line: from the last 14 days, else from older days
+  with a timed line referencing the agent, newest first (a few days at a time,
+  a bounded number of reads — a day may hold only a mention or a hidden line),
+  so an agent quiet for weeks still shows its last word. Lines in the same
+  minute keep their order in the graph.
 - **Rhythm is computed, never configured:** the median gap, in minutes,
   between the agent's consecutive lines over the last 14 days (today
-  included); fewer than 5 lines → `null`. `notes_7d` counts the lines of the
+  included), at least 1; fewer than 5 lines → `null`. `notes_7d` counts the lines of the
   last 7 days.
 - Days are journal days in the server's zone, like `today`.
 - Not here (dropped 2026-12-20): a health verdict and a link that opens the

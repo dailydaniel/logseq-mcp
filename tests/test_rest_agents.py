@@ -156,8 +156,9 @@ def test_overview_reads_in_bulk(api, graph):
     graph.calls.clear()
     api.get("/app/v1/agents")
     assert not [c for c in graph.calls if c.startswith("logseq.Editor.")]  # no per-agent calls
-    # taint (one blacklisted page each), registry, last days, lines, resolved refs
-    assert graph.calls.count("logseq.DB.datascriptQuery") <= 6
+    # taint (one blacklisted page each), registry, the window's lines, older days, one
+    # walk-back read (quiet's last word), resolved refs
+    assert graph.calls.count("logseq.DB.datascriptQuery") <= 7
 
 
 def test_agent_detail_notes_newest_first_with_task(api):
@@ -233,3 +234,66 @@ def test_requires_auth(tmp_path, graph, config):
     app = build_app(DeviceStore(tmp_path), reader_factory=lambda: Reader(Backend(graph), config, now=lambda: NOW))
     r = TestClient(app).get("/app/v1/agents")
     assert r.status_code == 401
+
+
+# -- review fixes ---------------------------------------------------------------
+
+
+def test_a_mention_inside_the_window_does_not_hide_an_old_last_word(api, graph):
+    # helper names quiet in a timed line yesterday: that day holds no line of quiet's.
+    Journal(graph).note(1, "15:00", "#_agents/claude/helper", "handed over to [[_agents/codex/quiet]]", uuid=300)
+    quiet = by_id(api.get("/app/v1/agents").json())["codex/quiet"]
+    assert quiet["last_note"]["date"] == iso(40) and quiet["last_note"]["text"] == "the last word"
+
+
+def test_a_hidden_line_on_a_newer_old_day_falls_back_to_the_visible_one(api, graph):
+    Journal(graph).note(30, "15:00", "#_agents/codex/quiet", "about [[secret]]", uuid=301)
+    quiet = by_id(api.get("/app/v1/agents").json())["codex/quiet"]
+    assert quiet["last_note"]["text"] == "the last word"
+
+
+def test_walking_back_is_bounded(api, graph):
+    from mcp_server_logseq.rest.agents import WALK_ROUNDS, WALK_STEP
+    graph.page("_agents/claude/named")
+    j = Journal(graph)
+    for n in range(20, 20 + WALK_STEP * WALK_ROUNDS + 5):  # only ever mentioned, never signed
+        j.note(n, "10:00", "#_agents/claude/helper", "pinged [[_agents/claude/named]]", uuid=600 + n)
+    graph.calls.clear()
+    named = by_id(api.get("/app/v1/agents").json())["claude/named"]
+    assert named["last_note"] is None
+    assert graph.calls.count("logseq.DB.datascriptQuery") <= 6 + WALK_ROUNDS
+
+
+def test_status_naming_a_hidden_page_is_dropped(api, graph):
+    graph.page("_agents/claude/leaky", properties={"status": ["secret/plan"], "tags": ["_work/acme"]})
+    leaky = by_id(api.get("/app/v1/agents").json())["claude/leaky"]
+    assert leaky["status"] is None and leaky["projects"] == ["acme"]
+
+
+def test_a_burst_in_one_minute_is_every_minute_and_the_later_block_is_last(api, graph):
+    graph.page("_agents/claude/fast")
+    j = Journal(graph)
+    for i in range(5):
+        j.note(0, "09:00", "#_agents/claude/fast", f"line {i}", uuid=400 + i)
+    fast = by_id(api.get("/app/v1/agents").json())["claude/fast"]
+    assert fast["rhythm_minutes"] == 1
+    assert fast["last_note"]["text"] == "line 4"
+    notes = api.get("/app/v1/agents/claude/fast").json()["notes"]
+    assert [n["text"] for n in notes] == [f"line {i}" for i in (4, 3, 2, 1, 0)]
+
+
+def test_a_project_slug_with_a_space(api, graph):
+    Journal(graph).note(0, "16:00", "#_agents/claude/bot", "spaced", work="my proj", uuid=500)
+    notes = api.get("/app/v1/agents/claude/bot").json()["notes"]
+    assert [(n["text"], n["work"]) for n in notes if n["text"] == "spaced"] == [("spaced", "my proj")]
+
+
+def test_excluded_projects_are_not_listed_from_lines(tmp_path, graph, config):
+    config.worklog = WorklogCfg(exclude=["beta"])
+    store = DeviceStore(tmp_path)
+    _, token = store.add("iPhone")
+    app = build_app(store, reader_factory=lambda: Reader(Backend(graph), config, now=lambda: NOW))
+    client = TestClient(app, raise_server_exceptions=False)
+    client.headers["Authorization"] = f"Bearer {token}"
+    bot = by_id(client.get("/app/v1/agents").json())["claude/bot"]
+    assert "beta" not in bot["projects"]
