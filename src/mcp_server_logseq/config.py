@@ -117,6 +117,19 @@ class WorklogCfg(_Section):
     agent_exclude: list[str] = Field(default_factory=list)
 
 
+class MemoryCfg(_Section):
+    """Agent memory (needs `[worklog]`: its agent registry is who may sign and pin).
+
+    `notes` are extra lines appended to the server instructions — deployment
+    rules that do not belong in this public repo. `shared_page` names a page of
+    notes for all agents (agents add to it only after the user says yes)."""
+
+    max_pins: int = Field(default=10, ge=0, le=50)
+    context_chars: int = Field(default=6000, ge=500, le=20000)
+    shared_page: str = ""
+    notes: list[str] = Field(default_factory=list)
+
+
 class AppCfg(_Section):
     """The App API's pairing settings, read by `kvali pair` and `kvali devices revoke`.
 
@@ -153,6 +166,7 @@ class _RawConfig(_Section):
     audit_log: Optional[AuditLogCfg] = None
     worklog: Optional[WorklogCfg] = None
     app: AppCfg = Field(default_factory=AppCfg)
+    memory: MemoryCfg = Field(default_factory=MemoryCfg)
     queries: dict[str, QueryCfg] = Field(default_factory=dict)
 
 
@@ -187,6 +201,7 @@ class AppConfig:
     queries: dict[str, CompiledQuery]
     config_dir: Optional[Path]
     app: AppCfg = field(default_factory=AppCfg)
+    memory: MemoryCfg = field(default_factory=MemoryCfg)
 
 
 # ---------------------------------------------------------------------------
@@ -372,4 +387,5 @@ def load_config(path: Optional[Path]) -> AppConfig:
         queries=queries,
         config_dir=base_dir,
         app=raw.app,
+        memory=raw.memory,
     )

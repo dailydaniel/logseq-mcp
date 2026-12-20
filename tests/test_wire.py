@@ -13,11 +13,16 @@ def test_a_block_loses_empty_fields_and_a_raw_content_equal_to_its_text() -> Non
     block = {
         "uuid": "u1", "text": "note", "raw_content": "note", "status": None,
         "page_refs": [], "properties": {}, "is_block_ref": False,
-        "children": [{"uuid": "u2", "text": "x", "raw_content": "x\nid:: u2", "tags": []}],
+        "children": [{"uuid": "u2", "text": "x", "raw_content": "x\nid:: u2", "tags": []},
+                     {"uuid": "u3", "text": "y", "raw_content": "y\nagent:: [[_agents/claude/a]]"},
+                     {"uuid": "u4", "text": "z", "raw_content": "z\nstatus:: unread"}],
     }
+    # id:: and agent:: are lines the server writes itself (edits ignore them); a
+    # user property keeps raw_content.
     assert server._prune(block) == {
         "uuid": "u1", "text": "note", "is_block_ref": False,
-        "children": [{"uuid": "u2", "text": "x", "raw_content": "x\nid:: u2"}],
+        "children": [{"uuid": "u2", "text": "x"}, {"uuid": "u3", "text": "y"},
+                     {"uuid": "u4", "text": "z", "raw_content": "z\nstatus:: unread"}],
     }
 
 
@@ -69,4 +74,4 @@ def test_a_called_tool_answers_in_compact_json() -> None:
     assert text.startswith('{"topic":"core","guide":"')
     body = json.loads(text)
     assert body["guide"].startswith("# Logseq MCP")
-    assert body["topics"] == ["queries", "tasks", "worklog", "setup"]
+    assert body["topics"] == ["memory", "queries", "tasks", "worklog", "setup"]

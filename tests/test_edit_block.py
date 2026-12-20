@@ -116,3 +116,31 @@ def test_other_differences_still_reject() -> None:
     client = FakeClient(content="hello\nid:: 6a9eb940-758e-4966-a31d-f91e79c35f42", page=page)
     with pytest.raises(WriteError, match="does not match"):
         _run(_cfg(), client, old="hullo", new="x")
+
+
+class _PropsClient(FakeClient):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.props: list[tuple] = []
+
+    async def call(self, method, args=None):
+        if method == "logseq.Editor.upsertBlockProperty":
+            self.props.append(tuple(args))
+            return None
+        return await super().call(method, args)
+
+
+def test_an_edit_keeps_the_persisted_id_the_caller_left_out() -> None:
+    """0.24: reads hide `id::` (a server line), so new_content usually lacks it."""
+    uid = "6a9eb940-758e-4966-a31d-f91e79c35f42"
+    client = _PropsClient(content=f"card\nid:: {uid}", page={"original-name": "byAgent/cards/x"})
+    asyncio.run(edit_block(_cfg(), client, "u1", "card", "card, fixed", "[[_agents/claude/a]]"))
+    assert client.updated == ("u1", "card, fixed")
+    assert client.props == [("u1", "id", uid), ("u1", "agent", "[[_agents/claude/a]]")]
+
+
+def test_an_edit_that_carries_its_id_writes_it_once() -> None:
+    uid = "6a9eb940-758e-4966-a31d-f91e79c35f42"
+    client = _PropsClient(content=f"card\nid:: {uid}", page={"original-name": "byAgent/cards/x"})
+    asyncio.run(edit_block(_cfg(), client, "u1", f"card\nid:: {uid}", f"card, fixed\nid:: {uid}"))
+    assert client.props == []

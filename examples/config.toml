@@ -62,6 +62,16 @@ agent_exclude = []
 # --- custom queries ---
 
 # advanced query as a self-contained EDN map (its own :rules and :inputs)
+[memory]
+# Agent memory (docs/memory.md); needs [worklog]. Pins an agent may add itself:
+max_pins = 10
+# Size of the session-start context, in characters:
+context_chars = 6000
+# A page of notes for every agent; agents add to it only after the user says yes:
+# shared_page = "byAgent/shared"
+# Deployment rules appended to the server instructions (kept out of the repo):
+# notes = ["Never write about client X."]
+
 [queries.week_plan]
 description = "Latest week-plan items (blocks)"
 file = "queries/week_plan.edn"
