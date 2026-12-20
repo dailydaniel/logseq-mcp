@@ -14,7 +14,7 @@ import re
 import pytest
 
 from mcp_server_logseq import writes
-from mcp_server_logseq.config import load_config
+from mcp_server_logseq.config import WorklogCfg, load_config
 from mcp_server_logseq.journal_tasks import (
     JournalTaskError, add_journal_tasks, match_roots, render_task, task_key,
 )
@@ -187,3 +187,19 @@ def test_pure_helpers() -> None:
     assert render_task({"title": "x", "page": "[[RL]]"}) == ("x", "TODO [[RL]] x")
     assert match_roots(["_study/tasks"], ["_study"]) == ["_study"]
     assert match_roots(["_studying"], ["_study", "_studying"]) == ["_studying"]
+    # 0.25: the archive segments come from [worklog].archive (default `archive`)
+    with pytest.raises(JournalTaskError, match="archived"):
+        match_roots(["_work", "_work/old/x"], ["_work"], ["Old"])
+    assert match_roots(["_work", "_work/archive/x"], ["_work"], ["old"]) == ["_work"]
+
+
+def test_the_archive_follows_the_worklog_config() -> None:
+    cfg = _cfg()
+    cfg.worklog = WorklogCfg(enabled=True, archive=["old", "done"])
+    client = FakeClient(path_refs=("_work", "_work/old", "_work/old/frisbee"))
+    with pytest.raises(JournalTaskError, match="archived"):
+        _add(client, ["t"], cfg=cfg)
+    assert not any(m == "logseq.Editor.insertBatchBlock" for m, _ in client.calls)
+    # `archive` is an ordinary project there
+    res = _add(FakeClient(path_refs=("nov 9th, 2026", "_work", "_work/archive")), ["t"], cfg=cfg)
+    assert res["tags"] == ["_work"]

@@ -55,7 +55,8 @@ exclude = ["archive"]
 # agents could write to would let them register themselves.
 agent_namespace = "_agents"
 agent_exclude = []
-# Past projects: the app lists them last and does not offer them for new plans.
+# Past projects: the app lists them last, and add_journal_tasks adds nothing under
+# them (#_work/archive/...).
 # archive = ["archive"]
 
 # App API pairing (`kvali pair`, `kvali devices revoke`). The OAuth client for

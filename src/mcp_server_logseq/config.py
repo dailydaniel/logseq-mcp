@@ -118,7 +118,7 @@ class WorklogCfg(_Section):
     # a registry the agents can write to is not a registry.
     agent_namespace: str = "_agents"
     agent_exclude: list[str] = Field(default_factory=list)
-    # Projects that are past work: the app lists them last and offers them for no new plans.
+    # Past projects: the app lists them last; add_journal_tasks adds nothing under them.
     archive: list[str] = Field(default_factory=lambda: ["archive"])
 
 
