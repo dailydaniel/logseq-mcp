@@ -345,21 +345,24 @@ class FakeLogseq:
                     pulled["parent"] = {}  # a top-level block: its parent is the page
                 rows.append([pulled])
             return rows
-        if '[:find ?name :where [?p :block/name ?n] [(clojure.string/starts-with? ?n "_")]' in dq:
-            return [[p.name] for p in self.pages.values() if canon_page_name(p.name).startswith("_")]
+        m = re.search(r'^\[:find \?name :where \[\?p :block/name \?n\] \[\(clojure\.string/starts-with\? \?n "([^"]+)"\)\]', dq)
+        if m:  # plan sections: the pages named `<prefix>…`
+            return [[p.name] for p in self.pages.values() if canon_page_name(p.name).startswith(m.group(1))]
         if ":block/parent ?plan" in dq:  # plan sections: plans' direct children, with their text
+            tag = re.search(r'\[\?wp :block/name "([^"]+)"\]', dq).group(1)
             rows = []
             for b in self.blocks.values():
                 page = self.pages[b.page]
-                if "_week_plan" not in self._refs(b) or not page.journal_day:
+                if tag not in self._refs(b) or not page.journal_day:
                     continue
                 for c in b.children:
                     child = self.blocks[c]
                     rows.append([child.uuid, child.content, page.journal_day, canon_page_name(page.name)])
             return rows
-        if ':block/name "_week_plan"' in dq and ":find ?d" in dq:  # days with a week plan tag
+        m = re.search(r'^\[:find \?d :where \[\?t :block/name "([^"]+)"\]', dq)
+        if m:  # days with a block tagged with the week plan tag
             return [[d] for d in sorted({self.pages[b.page].journal_day for b in self.blocks.values()
-                                         if "_week_plan" in self._refs(b) and self.pages[b.page].journal_day})]
+                                         if m.group(1) in self._refs(b) and self.pages[b.page].journal_day})]
         m = re.search(r"\[\(str \?u\) \?s\] \[\(contains\? #\{([^}]*)\} \?s\)\]", dq)
         if m:  # blocks by uuid
             wanted = set(re.findall(r'"([^"]+)"', m.group(1)))
@@ -407,7 +410,9 @@ class FakeLogseq:
                 yield b
                 for c in b.children:
                     yield from descendants(self.blocks[c])
-            roots = [b for b in self.blocks.values() if "_week_plan" in self._refs(b)]
+            m = re.search(r";fake-plan ([^\s\]]+)", dq)
+            tag = m.group(1) if m else "_week_plan"
+            roots = [b for b in self.blocks.values() if tag in self._refs(b)]
             return [[self._pulled(d)] for r in roots for d in descendants(r)]
         m = re.search(r";fake-(marker|nopage) (\w+)", dq)
         if m:  # a configured query in tests; `nopage` pulls no :block/page
