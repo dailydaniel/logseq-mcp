@@ -2,8 +2,8 @@
 
 **Status: design contract, implemented** (steps 2–5 of §7: the listener,
 device tokens, `kvali devices`, `kvali pair`, `POST /pair`, `GET /meta`, the
-read endpoints, the owner's writes, flashcards, week plans and the agents
-overview; server 0.21.0). It
+read endpoints, the owner's writes, flashcards, week plans, the agents
+overview and new agents; server 0.22.0). It
 describes the REST layer next to the MCP endpoint so a native phone app
 (Kvali) can read and edit the graph. Implementation lands in small steps, each
 in its own PR; this file changes with them.
@@ -365,17 +365,20 @@ Item  = { id: uuid, ref: uuid }                                   // a line `((r
   persisted `id::`, as after any write.
 - The answer is the plan as `/today` reads it (`plans`), from a fresh read.
 
-### Agents (0.21)
+### Agents (0.21; new agents 0.22)
 
-Read-only: what each agent is and what it wrote. Nothing here manages agents.
+What each agent is and what it wrote, and a new agent's registry page. Nothing
+here runs, stops or steers agents.
 
 | Call | Does |
 | --- | --- |
 | `GET /app/v1/agents` | `{agents: [Agent], resolved}` — every registered agent, the latest writer first, agents with no line last (then by id). `resolved` covers the `((refs))` in the last notes |
 | `GET /app/v1/agents/{runtime}/{name}?days=7` | `{agent: Agent, notes: [Note], resolved}` — one agent and its lines of the last `days` days (1–31, default 7; today counts as one), newest first. 404 for an unknown or hidden agent; the id is matched case-insensitively |
+| `POST /app/v1/agents` | body `{runtime, name, tags: [page name], status?, sources?}` → 201 `{agent: Agent}` (0.22, below) |
 
-`Agent` = `{id: "<runtime>/<name>", status, projects: [slug], last_note:
-{uuid, date, time, work, text}|null, rhythm_minutes, notes_7d}`.
+`Agent` = `{id: "<runtime>/<name>", status, projects: [slug], tags: [page],
+sources, last_note: {uuid, date, time, work, text}|null, rhythm_minutes,
+notes_7d}`.
 `Note` = `{uuid, date, time, work, task: {uuid, text}|null, text}`.
 
 - **Registry:** the agent pages, as `list_agents` reads them — exactly
@@ -384,7 +387,12 @@ Read-only: what each agent is and what it wrote. Nothing here manages agents.
   `status` is the page's `status::` (`null` if empty or if it names a hidden
   page); `projects` are the worklog projects its `tags::` name (`_work/acme` →
   `acme`), then the other projects it logged to in the days read, newest first
-  (`[worklog].exclude` applies to both).
+  (`[worklog].exclude` applies to both). `tags` (0.22) are the page names its
+  `tags::` holds, as written, once each, hidden pages left out; `sources` (0.22)
+  is its `sources::` as one line of text, `null` if empty or if it names a
+  hidden page. `status` and `sources` are read from the page's first,
+  properties block as written (Logseq's parsed value of `sources:: see [[X]]`
+  is only `X`), or from the page property when there is no such block.
 - **Lines:** journal blocks signed the way `add_journal_note` writes them —
   `HH:MM #_agents/<runtime>/<name> text` (or `#[[…]]`), under the project group
   `#_work/<slug>` and, for a task, a `((task))` anchor. A line written by hand
@@ -405,6 +413,51 @@ Read-only: what each agent is and what it wrote. Nothing here manages agents.
 - Days are journal days in the server's zone, like `today`.
 - Not here (dropped 2026-12-20): a health verdict and a link that opens the
   agent's session.
+
+#### A new agent (0.22)
+
+`POST /app/v1/agents` makes the registry page `_agents/<runtime>/<name>` the way
+the owner's own agent pages look — one block of page properties:
+
+```
+page_type:: #_Object
+tags:: [[_work/acme]], [[Acme/api]]
+sources::
+status:: active
+```
+
+through Logseq's `createPage` with those properties (they land on the page
+itself and in its first block, so the registry and `list_agents` read them
+without a re-index; a tag is written `[[name]]`, which Logseq reads like
+`#name`). Until the graph is re-indexed (or read afresh, as a synced copy
+is), Logseq keeps those values on the page as sent, so its own "pages tagged
+with" views and `page-property` queries may not list the new agent yet; the
+registry, the overview and the MCP tools do. The app's "start from an existing agent" is the app copying that
+agent's `tags`, `status` and `sources` into the request.
+
+- `runtime`, `name`: `^[a-z0-9][a-z0-9._-]{0,63}$`, else 400 `bad_name`; so is a
+  runtime in `[worklog].agent_exclude`.
+- `tags`: up to 30 page names (no `[`, `]`, `,` or line break), each an existing
+  page — 400 `unknown_page` if not, 404 if hidden; written with the page's own
+  name, once each.
+- `status`: one word (letters, digits, `_`, `-`), at most 40 characters,
+  default `active`. `sources`: one line, at most 500 characters, default empty;
+  a link to a hidden page in it is a 404, and so is text from a hidden block in
+  `sources` or `status` (checked before anything is written).
+- A blacklisted page name is a 404.
+- **The page exists:** a registered agent with the same tags, status and
+  sources → 200 `{agent}` (a resend). Another registered agent, or an agent
+  page not registered yet with other properties → 409
+  `{error: {code: "agent_exists", message}, agent: Agent|null}`. A page that is
+  only referenced (a link, a signed line; no agent properties) → 409 with code
+  `page_referenced` and `agent: null`: Logseq's `createPage` would leave it as
+  it is, so it has to be filled in Logseq or another name chosen.
+- **Read back:** the answer waits until the registry holds the page (Logseq
+  writes a new page's file within about a second, and the registry only counts
+  pages with a file) and its tags, status and sources are as sent; otherwise
+  502 "retry it", which is safe (see above). The wait is outside the write
+  lock: other writes go on meanwhile.
+- Audited as `POST /agents` (no block uuid).
 
 ### Cards
 

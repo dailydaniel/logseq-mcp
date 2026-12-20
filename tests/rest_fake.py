@@ -71,6 +71,10 @@ class FakeLogseq:
         self.drop_writes = False  # writes answer as usual but change nothing
         self.writes: list[tuple[str, list]] = []  # every write call, with its args
         self.files: dict[str, str] = {}  # graph files with `:file/content` (path → text)
+        # createPage with properties: Logseq writes the page's file about a second later.
+        # This many registry reads see the new page without a file first.
+        self.file_lag = 0
+        self._file_due: dict[int, int] = {}
 
     # -- building -----------------------------------------------------------
 
@@ -135,11 +139,27 @@ class FakeLogseq:
     # -- shapes -------------------------------------------------------------
 
     def _api_page(self, p: Page) -> dict:
-        out = {"id": p.id, "name": canon_page_name(p.name), "originalName": p.name,
-               "journal?": p.journal_day is not None}
+        out: dict[str, Any] = {"id": p.id, "name": canon_page_name(p.name), "originalName": p.name,
+                               "journal?": p.journal_day is not None}
         if p.journal_day:
             out["journalDay"] = p.journal_day
+        if p.file:
+            out["file"] = {"id": 50_000 + p.id}
+        if p.properties:  # getPage camelCases keys, properties' too
+            out["properties"] = {re.sub(r"_(\w)", lambda m: m.group(1).upper(), k): v
+                                 for k, v in p.properties.items()}
         return out
+
+    @staticmethod
+    def insert_properties(props: dict) -> str:
+        """The first block Logseq's createPage writes for these properties
+        (frontend.util.property/insert-properties: a list as `[[a]], [[b]]`)."""
+        lines = []
+        for k, v in props.items():
+            if isinstance(v, (list, tuple)):
+                v = ", ".join(f"[[{x}]]" for x in dict.fromkeys(v))
+            lines.append(f"{k.lower()}:: {str(v).strip()}")
+        return "\n".join(lines).rstrip()
 
     def _api_block(self, b: Block, children: bool) -> dict:
         out: dict[str, Any] = {
@@ -258,7 +278,13 @@ class FakeLogseq:
             day = int(datetime.datetime.strptime(plain, "%b %d, %Y").strftime("%Y%m%d"))
         if self.drop_writes:
             return None
-        return self._api_page(self.pages[self.page(name, journal_day=day)])
+        props = dict(properties or {})
+        pid = self.page(name, journal_day=day, properties=props, file=not (props and self.file_lag))
+        if props:
+            self.block(pid, self.insert_properties(props), pre_block=True)
+            if self.file_lag:
+                self._file_due[pid] = self.file_lag
+        return self._api_page(self.pages[pid])
 
     def block_by_uuid(self, uuid: str) -> Optional[Block]:
         return self._by_uuid(uuid)
@@ -272,8 +298,18 @@ class FakeLogseq:
         return [self.blocks[i].content for i in self.top[p.id]] if p else []
 
     def _query(self, dq: str) -> list:
+        m = re.search(r'\(clojure\.string/starts-with\? \?n "([^"]+)"\)\] \[\?p :block/file _\]', dq)
+        if m and ":block/pre-block? true" in dq:  # agent pages' first, properties blocks
+            return [[canon_page_name(self.pages[b.page].name), b.content] for b in self.blocks.values()
+                    if b.pre_block and self.pages[b.page].file
+                    and canon_page_name(self.pages[b.page].name).startswith(m.group(1))]
         m = re.search(r'\(clojure\.string/starts-with\? \?name "([^"]+)"\)\] \[\?p :block/file _\]', dq)
         if m and ":block/properties" in dq:  # the agents' registry, with page properties
+            for pid in list(self._file_due):  # Logseq's file writes catch up
+                self._file_due[pid] -= 1
+                if self._file_due[pid] <= 0:
+                    self.pages[pid].file = True
+                    del self._file_due[pid]
             return [[canon_page_name(p.name), p.name, p.properties or "none"] for p in self.pages.values()
                     if p.file and canon_page_name(p.name).startswith(m.group(1))]
         m = re.search(r'\(clojure\.string/starts-with\? \?an "([^"]+)"\)\]', dq)

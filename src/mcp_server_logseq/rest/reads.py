@@ -79,7 +79,12 @@ class NotFound(Exception):
 
 
 class BadRequest(Exception):
-    pass
+    """400. `code` names the reason when the app may act on it (`bad_name`,
+    `unknown_page`); plain `bad_request` otherwise."""
+
+    def __init__(self, message: str = "", code: str = "bad_request") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _page_entity_name(entity: dict) -> Optional[str]:
