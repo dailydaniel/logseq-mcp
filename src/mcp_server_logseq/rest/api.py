@@ -36,7 +36,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
 from . import srs
-from .agents import Agents
+from .agents import AgentExists, Agents, AgentWriter, parse_new_agent
 from .backend import Backend, BackendError
 from .blocks import _PROP_RE, is_uuid
 from .cards import Cards
@@ -420,7 +420,8 @@ def _writer(request: Request) -> Writer:
 def _status_of(exc: BaseException) -> int:
     if isinstance(exc, BackendError):
         return exc.status
-    for kind, status in ((NotFound, 404), (BadRequest, 400), (Conflict, 409), (Unprocessable, 422)):
+    for kind, status in ((NotFound, 404), (BadRequest, 400), (Conflict, 409), (AgentExists, 409),
+                         (Unprocessable, 422)):
         if isinstance(exc, kind):
             return status
     return 500
@@ -532,6 +533,14 @@ async def post_plan_groups(request: Request) -> JSONResponse:
     return await _audited(request, "POST /plans/groups", lambda: path_uuid, run)
 
 
+async def post_agent(request: Request) -> JSONResponse:
+    async def run():
+        new = parse_new_agent(await _body(request))
+        return await AgentWriter(_writer(request)).create(new)
+
+    return await _audited(request, "POST /agents", lambda: None, run)
+
+
 _TASK_FIELDS = ("marker", "priority", "scheduled", "deadline")
 
 
@@ -621,6 +630,13 @@ async def _conflict(request: Request, exc: Conflict) -> JSONResponse:
     )
 
 
+async def _agent_exists(request: Request, exc: AgentExists) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"code": "agent_exists", "message": exc.message}, "agent": exc.agent},
+        status_code=409,
+    )
+
+
 async def _unprocessable(request: Request, exc: Unprocessable) -> JSONResponse:
     return error(422, exc.code, exc.message)
 
@@ -630,7 +646,7 @@ async def _not_found(request: Request, exc: NotFound) -> JSONResponse:
 
 
 async def _bad_request(request: Request, exc: BadRequest) -> JSONResponse:
-    return error(400, "bad_request", str(exc) or "bad request")
+    return error(400, getattr(exc, "code", "bad_request"), str(exc) or "bad request")
 
 
 async def _backend_error(request: Request, exc: BackendError) -> JSONResponse:
@@ -675,6 +691,7 @@ def build_app(
             Route(f"{PREFIX}/plans", post_plan, methods=["POST"]),
             Route(f"{PREFIX}/plans/{{uuid}}/groups", post_plan_groups, methods=["POST"]),
             Route(f"{PREFIX}/agents", agents, methods=["GET"]),
+            Route(f"{PREFIX}/agents", post_agent, methods=["POST"]),
             Route(f"{PREFIX}/agents/{{runtime}}/{{name}}", agent, methods=["GET"]),
             Route(f"{PREFIX}/cards/decks", card_decks, methods=["GET"]),
             Route(f"{PREFIX}/cards/due", cards_due, methods=["GET"]),
@@ -683,6 +700,7 @@ def build_app(
         exception_handlers={
             HTTPException: _http_error,
             Conflict: _conflict,
+            AgentExists: _agent_exists,
             Unprocessable: _unprocessable,
             NotFound: _not_found,
             BadRequest: _bad_request,

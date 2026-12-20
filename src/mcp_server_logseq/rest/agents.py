@@ -21,16 +21,21 @@ consecutive lines over the last 14 days (fewer than 5 lines → null).
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import re
 import statistics
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..blacklist import canon_page_name
 from ..config import WorklogCfg, _edn_dumps
 from .. import queries as q
 from ..worklog import first_line, select_agents
+from ..writelock import write_lock
+from .backend import BackendError
 from .blocks import block_text, to_block
+from .edits import referenced_pages
 from .reads import BadRequest, NotFound, Reader, _rows
 
 RHYTHM_DAYS = 14
@@ -72,6 +77,30 @@ def _str_list(value: Any) -> list[str]:
     return []
 
 
+_REF_WRAP_RE = re.compile(r"^\[\[(.+)\]\]$")
+
+
+def _page_names(value: Any) -> list[str]:
+    """Page names in a property value: a list or set of names (as Logseq keeps a parsed
+    `tags::`, or as the app's createPage passed them) or text like `#a, [[b c]]`. Once each."""
+    out: dict[str, str] = {}
+    for v in _str_list(value):
+        v = v.lstrip("#").strip()
+        m = _REF_WRAP_RE.match(v)
+        if m:
+            v = m.group(1).strip()
+        if v:
+            out.setdefault(canon_page_name(v), v)
+    return list(out.values())
+
+
+def _text_value(value: Any) -> str:
+    """A property value as one line of text (a list joined with `, `)."""
+    if isinstance(value, str):
+        return value.strip()
+    return ", ".join(_str_list(value))
+
+
 def _prop(props: dict, key: str) -> Any:
     """A page property by name, whatever shape the keys come in (`status`, `:status`)."""
     for k, v in props.items():
@@ -91,7 +120,7 @@ class Agents:
     # -- the registry ----------------------------------------------------------
 
     async def registry(self) -> dict[str, dict]:
-        """canonical id → `{id, status, projects}` for every visible registered agent."""
+        """canonical id → `{id, status, projects, tags, sources}` for every visible registered agent."""
         dq = (
             "[:find ?name ?orig ?props :where [?p :block/name ?name] "
             f"[(clojure.string/starts-with? ?name {_edn_dumps(self.ns + '/')})] [?p :block/file _] "
@@ -112,18 +141,31 @@ class Agents:
             status = next(iter(_str_list(_prop(props, "status"))), None)
             if status and (bl.is_page_excluded(status) or bl.leaks(status)):
                 status = None  # `status:: [[hidden page]]` must not name it
-            out[key] = {"id": agent_id, "status": status, "projects": self._projects(props, bl)}
+            tags = [t for t in _page_names(_prop(props, "tags")) if not bl.is_page_excluded(t)]
+            out[key] = {"id": agent_id, "status": status, "projects": self._projects(tags),
+                        "tags": tags, "sources": self._sources(_prop(props, "sources"), bl)}
         return out
 
-    def _projects(self, props: dict, bl) -> list[str]:
-        """The worklog projects the agent page is tagged with (`_work/acme` → `acme`)."""
+    def _projects(self, tags: list[str]) -> list[str]:
+        """The worklog projects among the agent page's (visible) tags (`_work/acme` → `acme`)."""
         out: list[str] = []
         excluded = {canon_page_name(e) for e in self.worklog.exclude}
-        for tag in _str_list(_prop(props, "tags")):
+        for tag in tags:
             slug = self._project_of(tag)
-            if slug and canon_page_name(slug) not in excluded and not bl.is_page_excluded(tag):
+            if slug and canon_page_name(slug) not in excluded:
                 out.append(slug)
         return list(dict.fromkeys(out))
+
+    @staticmethod
+    def _sources(value: Any, bl) -> Optional[str]:
+        """`sources::` as text; None when empty or when it would name a hidden page."""
+        text = _text_value(value)
+        if not text:
+            return None
+        names = set(referenced_pages(text)) | set(_page_names(value) if not isinstance(value, str) else [])
+        if any(bl.is_page_excluded(n) for n in names) or bl.leaks(text):
+            return None
+        return text
 
     def _project_of(self, page: str) -> Optional[str]:
         """`_work/acme` → `acme` (a direct child of the worklog namespace), else None."""
@@ -256,6 +298,8 @@ class Agents:
             "id": agent["id"],
             "status": agent["status"],
             "projects": projects,
+            "tags": agent["tags"],
+            "sources": agent["sources"],
             "last_note": None if latest is None else {
                 k: latest[k] for k in ("uuid", "date", "time", "work", "text")},
             "rhythm_minutes": self._rhythm([n for n in lines if n["date"] >= rhythm_from]),
@@ -298,6 +342,12 @@ class Agents:
             "resolved": await self.reader.resolved([line["block"] for line in notes]),
         }
 
+    async def one(self, key: str) -> dict:
+        """One registered agent's summary (`key` canonical `<runtime>/<name>`); NotFound if
+        the registry does not hold it (yet)."""
+        agents, lines, today = await self._read(RHYTHM_DAYS, only=key)
+        return self._summary(agents[key], lines.get(key, []), today)
+
     async def _tasks(self, uuids: list[str]) -> dict[str, dict]:
         """uuid → `{uuid, text}` for the visible blocks among these (one query)."""
         if not uuids:
@@ -321,4 +371,171 @@ class Agents:
         return n
 
 
-__all__ = ["Agents"]
+# -- creating an agent (POST /agents, 0.22) -------------------------------------------
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+STATUS_RE = re.compile(r"^[\w-]*$")
+TAGS_MAX = 30
+STATUS_MAX = 40
+SOURCES_MAX = 500
+TAG_MAX = 200
+# After the createPage settle, the registry is asked this many more times, this far apart:
+# Logseq writes a new page's file in batches about a second apart, and the registry only
+# holds pages with a file.
+REGISTER_POLLS = 5
+REGISTER_WAIT = 1.0
+
+
+class AgentExists(Exception):
+    """409: the page is taken by another agent (or by a page that is no agent).
+    `agent` is that agent's summary, or None."""
+
+    def __init__(self, agent: Optional[dict], message: str) -> None:
+        super().__init__(message)
+        self.agent = agent
+        self.message = message
+
+
+@dataclass
+class NewAgent:
+    runtime: str
+    name: str
+    tags: list[str] = field(default_factory=list)
+    status: str = "active"
+    sources: str = ""
+
+    @property
+    def key(self) -> str:
+        return f"{self.runtime}/{self.name}"
+
+
+def parse_new_agent(data: dict) -> NewAgent:
+    """The body of POST /agents, checked for shape (pages are checked by the writer)."""
+    unknown = sorted(set(data) - {"runtime", "name", "tags", "status", "sources"})
+    if unknown:
+        raise BadRequest(f"unknown field(s): {', '.join(unknown)}")
+    for f in ("runtime", "name"):
+        v = data.get(f)
+        if not isinstance(v, str) or not SLUG_RE.match(v):
+            raise BadRequest(f"{f} must be 1–64 of a-z, 0-9, '.', '_', '-' (starting with a letter or digit)",
+                             code="bad_name")
+    tags = data.get("tags", [])
+    if not isinstance(tags, list) or len(tags) > TAGS_MAX:
+        raise BadRequest(f"tags must be a list of at most {TAGS_MAX} page names")
+    clean: dict[str, str] = {}
+    for t in tags:
+        if not isinstance(t, str) or not t.strip() or len(t) > TAG_MAX or any(c in t for c in "[],\n\r"):
+            raise BadRequest("each tag must be a page name without [ ] , or line breaks")
+        t = t.strip()
+        clean.setdefault(canon_page_name(t), t)
+    status = data.get("status", "active")
+    if status is None:
+        status = "active"
+    if not isinstance(status, str) or len(status) > STATUS_MAX or not STATUS_RE.match(status.strip()):
+        raise BadRequest(f"status must be one word (letters, digits, _ or -), at most {STATUS_MAX} characters")
+    sources = data.get("sources", "") or ""
+    if not isinstance(sources, str) or len(sources) > SOURCES_MAX or "\n" in sources or "\r" in sources:
+        raise BadRequest(f"sources must be one line of at most {SOURCES_MAX} characters")
+    return NewAgent(data["runtime"], data["name"], list(clean.values()), status.strip(), sources.strip())
+
+
+class AgentWriter:
+    """Creates an agent's registry page the way the owner's own agent pages look:
+
+        page_type:: #_Object
+        tags:: [[_work/acme]], [[Acme/api]]
+        sources::
+        status:: active
+
+    through `createPage` with properties, which puts them on the page itself (no
+    re-index needed for the registry to read them) and writes them as its first block.
+    Idempotent by name: a resend of the same request answers 200."""
+
+    def __init__(self, writer) -> None:
+        self.w = writer
+        self.backend = writer.backend
+        self.config = writer.config
+        self.worklog = self.config.worklog or WorklogCfg()
+
+    async def create(self, new: NewAgent) -> tuple[int, dict]:
+        ns = self.worklog.agent_namespace.strip().strip("/")
+        page = f"{ns}/{new.runtime}/{new.name}"
+        if not select_agents([[canon_page_name(page), page]], self.worklog.agent_namespace,
+                             self.worklog.agent_exclude):
+            raise BadRequest(f"{new.key} is excluded from the agents' registry", code="bad_name")
+        key = canon_page_name(new.key)
+        async with write_lock():
+            reader = self.w._reader()
+            bl = await reader.blacklist()
+            if bl.is_page_excluded(page):
+                raise NotFound()
+            if new.sources:
+                await self.w._refuse_hidden_refs(reader, new.sources)
+            tags = await self._check_tags(new.tags, bl)
+            existing = await self.backend.call("logseq.Editor.getPage", [canon_page_name(page)])
+            if isinstance(existing, dict):
+                return await self._existing(existing, key, tags, new)
+            props = {"page_type": "#_Object", "tags": tags, "sources": new.sources, "status": new.status}
+            await self.backend.call("logseq.Editor.createPage",
+                                    [page, props, {"redirect": False, "createFirstBlock": False}])
+            agent = await self._registered(key)
+            if agent is None:
+                raise BackendError(502, "backend_error", "Logseq has not registered the agent page yet; retry it")
+            if not self._matches(agent, tags, new):
+                raise BackendError(502, "backend_error", "Logseq saved the agent page otherwise; re-read it")
+            return 201, {"agent": agent}
+
+    async def _check_tags(self, tags: list[str], bl) -> list[str]:
+        """Each tag an existing visible page: its name as Logseq keeps it."""
+        out: list[str] = []
+        for t in tags:
+            if bl.is_page_excluded(t):
+                raise NotFound()
+            entity = await self.backend.call("logseq.Editor.getPage", [canon_page_name(t)])
+            if not isinstance(entity, dict):
+                raise BadRequest(f"no page named {t!r}", code="unknown_page")
+            name = entity.get("originalName") or entity.get("original-name") or t
+            if bl.is_page_excluded(name):
+                raise NotFound()
+            out.append(name)
+        return out
+
+    async def _existing(self, entity: dict, key: str, tags: list[str], new: NewAgent) -> tuple[int, dict]:
+        """The page is there already: a resend of this request (200), or taken (409)."""
+        props = entity.get("properties") if isinstance(entity.get("properties"), dict) else {}
+        same = (
+            {canon_page_name(t) for t in _page_names(_prop(props, "tags"))} == {canon_page_name(t) for t in tags}
+            and (_text_value(_prop(props, "status")) or "") == new.status
+            and _text_value(_prop(props, "sources")) == new.sources
+        )
+        agent = await self._summary(key)
+        if not same:
+            raise AgentExists(agent, f"there is a page for {new.key} already")
+        if agent is None:  # ours, its file not written yet: the app tries again later
+            raise BackendError(502, "backend_error", "Logseq has not registered the agent page yet; retry it")
+        return 200, {"agent": agent}
+
+    async def _summary(self, key: str) -> Optional[dict]:
+        try:
+            return await Agents(self.w._reader()).one(key)
+        except NotFound:
+            return None
+
+    async def _registered(self, key: str) -> Optional[dict]:
+        """The new agent's summary once the registry holds it, or None after the polls."""
+        for attempt in range(REGISTER_POLLS + 1):
+            if self.w.settle:
+                await asyncio.sleep(self.w.settle if attempt == 0 else REGISTER_WAIT)
+            agent = await self._summary(key)
+            if agent is not None:
+                return agent
+        return None
+
+    @staticmethod
+    def _matches(agent: dict, tags: list[str], new: NewAgent) -> bool:
+        return ({canon_page_name(t) for t in agent["tags"]} == {canon_page_name(t) for t in tags}
+                and (agent["status"] or "") == new.status
+                and (agent["sources"] or "") == new.sources)
+
+
+__all__ = ["Agents", "AgentWriter", "AgentExists", "NewAgent", "parse_new_agent"]

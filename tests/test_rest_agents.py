@@ -127,6 +127,7 @@ def test_overview_summary_fields(api):
     bot = agents["claude/bot"]
     assert bot["status"] == "active"
     assert bot["projects"] == ["acme", "beta"]  # its tag first, then where it logged
+    assert bot["tags"] == ["_work/acme", "claude/code"] and bot["sources"] is None
     assert bot["last_note"] == {"uuid": uid(101), "date": iso(0), "time": "11:00", "work": "acme",
                                 "text": f"wrote the parser, see (({uid(1)}))"}
     # Lines at days 0,0,1,1,2,8,10 (the hidden-task line counts; its task is hidden, not
@@ -143,8 +144,8 @@ def test_overview_summary_fields(api):
     assert quiet["last_note"]["date"] == iso(40) and quiet["last_note"]["text"] == "the last word"
     assert quiet["notes_7d"] == 0 and quiet["rhythm_minutes"] is None
     idle = agents["claude/idle"]
-    assert idle == {"id": "claude/idle", "status": None, "projects": [], "last_note": None,
-                    "rhythm_minutes": None, "notes_7d": 0}
+    assert idle == {"id": "claude/idle", "status": None, "projects": [], "tags": [], "sources": None,
+                    "last_note": None, "rhythm_minutes": None, "notes_7d": 0}
 
 
 def test_overview_resolves_refs_in_last_notes(api):
@@ -297,3 +298,153 @@ def test_excluded_projects_are_not_listed_from_lines(tmp_path, graph, config):
     client.headers["Authorization"] = f"Bearer {token}"
     bot = by_id(client.get("/app/v1/agents").json())["claude/bot"]
     assert "beta" not in bot["projects"]
+
+
+# -- POST /agents (0.22) ---------------------------------------------------------------
+
+
+@pytest.fixture
+def wapi(tmp_path, graph, config):
+    from mcp_server_logseq.rest.writes import Writer
+
+    store = DeviceStore(tmp_path)
+    _, token = store.add("iPhone")
+    backend = Backend(graph)
+    app = build_app(store, reader_factory=lambda: Reader(backend, config, now=lambda: NOW),
+                    writer_factory=lambda: Writer(backend, config, now=lambda: NOW, settle=0))
+    client = TestClient(app, raise_server_exceptions=False)
+    client.headers["Authorization"] = f"Bearer {token}"
+    return client, store
+
+
+def test_create_an_agent_like_the_owners_own_pages(wapi, graph):
+    client, store = wapi
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "new-bot",
+                                            "tags": ["_work/acme", "projects", "PROJECTS"]})
+    assert r.status_code == 201, r.text
+    agent = r.json()["agent"]
+    assert agent == {"id": "claude/new-bot", "status": "active", "projects": ["acme"],
+                     "tags": ["_work/acme", "Projects"], "sources": None, "last_note": None,
+                     "rhythm_minutes": None, "notes_7d": 0}
+    # One createPage: the properties go on the page and into its first block.
+    creates = [a for m, a in graph.writes if m == "logseq.Editor.createPage"]
+    assert creates == [["_agents/claude/new-bot",
+                        {"page_type": "#_Object", "tags": ["_work/acme", "Projects"], "sources": "",
+                         "status": "active"},
+                        {"redirect": False, "createFirstBlock": False}]]
+    assert graph.page_contents("_agents/claude/new-bot") == [
+        "page_type:: #_Object\ntags:: [[_work/acme]], [[Projects]]\nsources:: \nstatus:: active"]
+    # The registry and the MCP tools see it now.
+    assert "claude/new-bot" in by_id(client.get("/app/v1/agents").json())
+    assert [(w.endpoint, w.status, w.block_uuid) for w in store.recent_writes()][:1] == [("POST /agents", 201, None)]
+
+
+def test_a_resend_answers_200_and_writes_nothing(wapi, graph):
+    client, _ = wapi
+    body = {"runtime": "claude", "name": "new-bot", "tags": ["Projects"], "status": "paused", "sources": "the wiki"}
+    first = client.post("/app/v1/agents", json=body)
+    assert first.status_code == 201
+    assert first.json()["agent"]["status"] == "paused" and first.json()["agent"]["sources"] == "the wiki"
+    writes = len(graph.writes)
+    again = client.post("/app/v1/agents", json=body)
+    assert again.status_code == 200 and again.json() == first.json()
+    assert len(graph.writes) == writes
+
+
+def test_a_taken_name_is_409_with_the_agent_there(wapi):
+    client, _ = wapi
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "bot", "tags": ["Projects"]})
+    assert r.status_code == 409
+    body = r.json()
+    assert body["error"]["code"] == "agent_exists"
+    assert body["agent"]["id"] == "claude/bot" and body["agent"]["tags"] == ["_work/acme", "claude/code"]
+
+
+def test_a_page_that_is_no_agent_is_409_without_one(wapi):
+    client, _ = wapi
+    # Mentioned somewhere, so Logseq has the page; createPage would leave it as it is.
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "ghost"})
+    assert r.status_code == 409 and r.json()["agent"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("runtime", "Claude"), ("name", "two words"), ("name", "a/b"), ("name", ""), ("name", "-x"),
+    ("name", "x" * 65), ("runtime", None),
+])
+def test_bad_names(wapi, field, value):
+    client, _ = wapi
+    body = {"runtime": "claude", "name": "ok"}
+    body[field] = value
+    r = client.post("/app/v1/agents", json=body)
+    assert r.status_code == 400 and r.json()["error"]["code"] == "bad_name"
+
+
+@pytest.mark.parametrize("body", [
+    {"tags": "Projects"}, {"tags": ["a, b"]}, {"tags": ["[[Projects]]"]}, {"tags": [""]},
+    {"tags": ["p"] * 31}, {"status": "two words"}, {"status": "x" * 41}, {"sources": "a\nb"},
+    {"sources": "x" * 501}, {"extra": 1},
+])
+def test_bad_fields(wapi, body):
+    client, _ = wapi
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "ok", **body})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "bad_request"
+
+
+def test_tags_must_be_existing_visible_pages(wapi, graph):
+    client, _ = wapi
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "ok", "tags": ["No such page"]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "unknown_page"
+    assert client.post("/app/v1/agents", json={"runtime": "claude", "name": "ok",
+                                               "tags": ["secret"]}).status_code == 404
+    assert client.post("/app/v1/agents", json={"runtime": "claude", "name": "ok",
+                                               "sources": "see [[secret]]"}).status_code == 404
+    assert not [m for m, _ in graph.writes if m == "logseq.Editor.createPage"]
+
+
+def test_a_hidden_or_excluded_name_is_refused(wapi, config):
+    client, _ = wapi
+    assert client.post("/app/v1/agents", json={"runtime": "claude", "name": "hush"}).status_code == 404
+    config.worklog = WorklogCfg(agent_exclude=["retired"])
+    r = client.post("/app/v1/agents", json={"runtime": "retired", "name": "x"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "bad_name"
+
+
+def test_the_registry_catching_up_after_the_file_write(wapi, graph):
+    client, _ = wapi
+    graph.file_lag = 2  # two registry reads before Logseq has written the page's file
+    r = client.post("/app/v1/agents", json={"runtime": "codex", "name": "late"})
+    assert r.status_code == 201 and r.json()["agent"]["id"] == "codex/late"
+
+
+def test_a_page_never_registered_is_a_502_and_the_resend_finishes(wapi, graph):
+    client, _ = wapi
+    graph.file_lag = 100
+    r = client.post("/app/v1/agents", json={"runtime": "codex", "name": "slow"})
+    assert r.status_code == 502
+    graph.file_lag = 0
+    for pid in list(graph._file_due):  # the file is written meanwhile
+        graph.pages[pid].file = True
+    graph._file_due.clear()
+    again = client.post("/app/v1/agents", json={"runtime": "codex", "name": "slow"})
+    assert again.status_code == 200 and again.json()["agent"]["id"] == "codex/slow"
+
+
+def test_a_dropped_write_is_a_502(wapi, graph):
+    client, _ = wapi
+    graph.drop_writes = True
+    assert client.post("/app/v1/agents", json={"runtime": "codex", "name": "lost"}).status_code == 502
+
+
+def test_sources_naming_a_hidden_page_is_not_shown(api, graph):
+    graph.page("_agents/claude/src", properties={"tags": ["Projects"], "sources": ["secret", "Notes"]})
+    graph.page("_agents/claude/src2", properties={"sources": "the wiki, [[Notes]]"})
+    agents = by_id(api.get("/app/v1/agents").json())
+    assert agents["claude/src"]["sources"] is None
+    assert agents["claude/src2"]["sources"] == "the wiki, [[Notes]]"
+    assert agents["claude/src"]["tags"] == ["Projects"]
+
+
+def test_tags_written_as_text_are_read_as_page_names(api, graph):
+    graph.page("_agents/claude/text", properties={"tags": "#_work/acme, [[Notes]], #[[Big Page]], [[secret]]"})
+    agent = by_id(api.get("/app/v1/agents").json())["claude/text"]
+    assert agent["tags"] == ["_work/acme", "Notes", "Big Page"] and agent["projects"] == ["acme"]
