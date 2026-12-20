@@ -30,6 +30,8 @@ class Page:
     id: int
     name: str
     journal_day: Optional[int] = None
+    file: bool = True  # False: a page Logseq knows only because something mentions it
+    properties: dict = field(default_factory=dict)  # `:block/properties` of the page
 
 
 @dataclass
@@ -72,9 +74,10 @@ class FakeLogseq:
 
     # -- building -----------------------------------------------------------
 
-    def page(self, name: str, journal_day: Optional[int] = None) -> int:
+    def page(self, name: str, journal_day: Optional[int] = None, *, file: bool = True,
+             properties: Optional[dict] = None) -> int:
         pid = len(self.pages) + 1
-        self.pages[pid] = Page(pid, name, journal_day)
+        self.pages[pid] = Page(pid, name, journal_day, file, dict(properties or {}))
         self.top[pid] = []
         return pid
 
@@ -269,6 +272,43 @@ class FakeLogseq:
         return [self.blocks[i].content for i in self.top[p.id]] if p else []
 
     def _query(self, dq: str) -> list:
+        m = re.search(r'\(clojure\.string/starts-with\? \?name "([^"]+)"\)\] \[\?p :block/file _\]', dq)
+        if m and ":block/properties" in dq:  # the agents' registry, with page properties
+            return [[canon_page_name(p.name), p.name, p.properties or "none"] for p in self.pages.values()
+                    if p.file and canon_page_name(p.name).startswith(m.group(1))]
+        m = re.search(r'\(clojure\.string/starts-with\? \?an "([^"]+)"\)\]', dq)
+        if m and "[:find ?an ?d :where" in dq:  # older days with a timed line, per agent page
+            before = int(re.search(r"\(< \?d (\d+)\)", dq).group(1))
+            pairs: set[tuple[str, int]] = set()
+            for b in self.blocks.values():
+                day = self.pages[b.page].journal_day
+                if not day or day >= before or not re.match(r"^\d{1,2}:\d{2}\s+#", b.content):
+                    continue
+                for n in self._refs(b):
+                    if n.startswith(m.group(1)):
+                        pairs.add((n, day))
+            return [[n, d] for n, d in sorted(pairs)]
+        if m and ":block/parent [:block/content" in dq:  # agents' lines on some days
+            days = {int(d) for d in re.findall(r"\d{8}", dq.split("contains? #{", 1)[1].split("}", 1)[0])}
+            rows = []
+            for b in self.blocks.values():
+                if self.pages[b.page].journal_day not in days:
+                    continue
+                if not any(n.startswith(m.group(1)) for n in self._refs(b)):
+                    continue
+                pulled = self._pulled(b)
+                pulled.pop("marker", None)
+                pulled["id"] = b.id  # :db/id — later blocks have higher ids
+                parent = self.blocks.get(b.parent)
+                if parent is not None:
+                    pulled["parent"] = {"content": parent.content}
+                    grand = self.blocks.get(parent.parent)
+                    if grand is not None:
+                        pulled["parent"]["parent"] = {"content": grand.content}
+                else:
+                    pulled["parent"] = {}  # a top-level block: its parent is the page
+                rows.append([pulled])
+            return rows
         if '[:find ?name :where [?p :block/name ?n] [(clojure.string/starts-with? ?n "_")]' in dq:
             return [[p.name] for p in self.pages.values() if canon_page_name(p.name).startswith("_")]
         if ":block/parent ?plan" in dq:  # plan sections: plans' direct children, with their text
