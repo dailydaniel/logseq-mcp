@@ -69,6 +69,7 @@ class FakeLogseq:
         self.fail_on: Optional[str] = None  # method name → answer {"error": ...}
         self.null_on: Optional[str] = None  # method name → answer null
         self.drop_writes = False  # writes answer as usual but change nothing
+        self.misplace_moves = False  # moveBlock answers but leaves the block where it was
         self.writes: list[tuple[str, list]] = []  # every write call, with its args
         self.files: dict[str, str] = {}  # graph files with `:file/content` (path → text)
         # createPage with properties: Logseq writes the page's file about a second later.
@@ -210,7 +211,9 @@ class FakeLogseq:
         if method == "logseq.DB.datascriptQuery":
             return self._query(args[0])
         if method in ("logseq.Editor.appendBlockInPage", "logseq.Editor.updateBlock",
-                      "logseq.Editor.createPage", "logseq.Editor.upsertBlockProperty"):
+                      "logseq.Editor.createPage", "logseq.Editor.upsertBlockProperty",
+                      "logseq.Editor.insertBlock", "logseq.Editor.removeBlock",
+                      "logseq.Editor.moveBlock"):
             self.writes.append((method, args))
             return getattr(self, "_" + method.rsplit(".", 1)[1])(*args)
         raise AssertionError(f"unexpected call {method}")
@@ -242,6 +245,73 @@ class FakeLogseq:
             self.top[page.id].append(bid)
         self.blocks[bid] = b
         return self._api_block(b, False)
+
+    def _level(self, b: Block) -> list[int]:
+        """The list `b` sits in: its parent's children, or its page's top blocks."""
+        return self.top[b.page] if b.parent == b.page and b.parent not in self.blocks else \
+            self.blocks[b.parent].children
+
+    def _insertBlock(self, target: str, content: str, opts: Optional[dict] = None) -> Any:
+        """As Logseq: `sibling` → next to the target (`before` it, else after it);
+        otherwise its first child."""
+        opts = opts or {}
+        anchor = self._by_uuid(target)
+        if anchor is None:
+            return None
+        custom = opts.get("customUUID")
+        if custom and self._by_uuid(custom):
+            return {"error": f"Custom block UUID already exists ({custom})."}
+        new_uuid = custom or str(uuidlib.uuid4())
+        text = f"{content}\nid:: {new_uuid}" if custom else content
+        if self.drop_writes:
+            return {"uuid": new_uuid, "content": text}
+        self._next += 1
+        bid = self._next
+        if opts.get("sibling"):
+            b = Block(bid, new_uuid, text, anchor.page, anchor.parent)
+            level = self._level(anchor)
+            at = level.index(anchor.id) + (0 if opts.get("before") else 1)
+            level.insert(at, bid)
+        else:
+            b = Block(bid, new_uuid, text, anchor.page, anchor.id)
+            anchor.children.insert(0, bid)
+        self.blocks[bid] = b
+        return self._api_block(b, False)
+
+    def _removeBlock(self, uuid: str) -> Any:
+        b = self._by_uuid(uuid)
+        if b is None:
+            return None  # Logseq says nothing
+        if self.drop_writes:
+            return None
+        self._level(b).remove(b.id)
+
+        def drop(x: Block) -> None:
+            for c in x.children:
+                drop(self.blocks[c])
+            del self.blocks[x.id]
+
+        drop(b)
+        return None
+
+    def _moveBlock(self, src: str, target: str, opts: Optional[dict] = None) -> Any:
+        """As Logseq's moveBlock: `children` → the target's first child; `before` → right
+        before it; else right after it, on its level."""
+        opts = opts or {}
+        b, t = self._by_uuid(src), self._by_uuid(target)
+        if b is None or t is None:
+            return None
+        if self.drop_writes or self.misplace_moves:
+            return None
+        self._level(b).remove(b.id)
+        if opts.get("children"):
+            b.parent = t.id
+            t.children.insert(0, b.id)
+        else:
+            b.parent = t.parent
+            level = self._level(t)
+            level.insert(level.index(t.id) + (0 if opts.get("before") else 1), b.id)
+        return None
 
     def _updateBlock(self, uuid: str, content: str, opts: Optional[dict] = None) -> Any:
         b = self._by_uuid(uuid)

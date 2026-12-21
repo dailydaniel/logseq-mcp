@@ -238,7 +238,7 @@ def test_the_fake_agrees_those_texts_would_hide_the_block(graph, content):
 
 @pytest.mark.parametrize("body", [
     {"client_id": NEW, "content": "x"},
-    {"client_id": NEW, "content": "x", "page": "Projects", "parent": uid(10)},
+    {"client_id": NEW, "content": "x", "parent": uid(10), "after": uid(11)},  # page + parent: 0.30 fallback
     {"client_id": NEW, "content": "x", "page": ""},
     {"client_id": NEW, "content": "x", "parent": "not-a-uuid"},
     {"client_id": NEW, "content": f"x\nid:: {NEW2}", "page": "Projects"},
@@ -635,7 +635,7 @@ def test_writes_need_a_token(api, graph, method, path):
 
 def test_wrong_method_on_a_write_path(api):
     assert api.get("/app/v1/journal").status_code == 405
-    assert api.delete(f"/app/v1/blocks/{uid(2)}").status_code == 405
+    assert api.put(f"/app/v1/blocks/{uid(2)}").status_code == 405  # DELETE is a write since 0.30
 
 
 def test_rest_writes_do_not_overlap(graph, config):

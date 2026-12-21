@@ -7,6 +7,8 @@
     kvali devices add NAME           add a device; prints its token once
     kvali devices revoke ID          revoke a device's token (and its tailnet node)
     kvali audit [-n N]               the last N writes from the app (default 50)
+    kvali trash [-n N]               blocks deleted from the app, newest first
+    kvali trash show ID              one of them as Logseq text, to paste back
 
 Run it where the server runs, with the same `LOGSEQ_MCP_STATE_DIR` (in Docker:
 `docker exec <container> uv run --no-dev kvali devices`). `kvali` reads the env
@@ -109,6 +111,53 @@ def _print_writes(writes: list[WriteRecord]) -> None:
     widths = [max(len(str(r[i])) for r in (header, *rows)) for i in range(len(header))]
     for row in (header, *rows):
         print("  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip())
+
+
+def _outline(node: dict, depth: int = 0) -> list[str]:
+    """A deleted block as Logseq writes it: `- text`, continuation lines under it, an
+    `id::` so references to it work again once it is pasted back."""
+    content = node.get("content") or ""
+    lines = content.split("\n")
+    if node.get("uuid") and not any(ln.strip().lower().startswith("id::") for ln in lines):
+        lines.append(f"id:: {node['uuid']}")
+    pad = "\t" * depth
+    out = [f"{pad}- {lines[0]}"] + [f"{pad}  {ln}" for ln in lines[1:]]
+    for child in node.get("children") or []:
+        out.extend(_outline(child, depth + 1))
+    return out
+
+
+def _count(node: dict) -> int:
+    return sum(1 + _count(c) for c in node.get("children") or [])
+
+
+def _trash(store: DeviceStore, args: argparse.Namespace) -> int:
+    if args.trash_action == "show":
+        records = store.deleted(record_id=args.id)
+        if not records:
+            raise Failed(f"no deleted block {args.id} (see `kvali trash`)")
+        r = records[0]
+        parent = r.snapshot.get("parent")
+        print(
+            f"Deleted {_local(r.at)} from {r.page!r}" + (f", under block {parent}" if parent else "")
+            + ". Paste the lines below into that page in Logseq:", file=sys.stderr,
+        )
+        print("\n".join(_outline(r.snapshot["tree"])))
+        return 0
+    records = store.deleted(limit=args.limit)
+    if not records:
+        print("no deleted blocks")
+        return 0
+    header = ("ID", "DELETED", "PAGE", "NESTED", "TEXT")
+    rows = [
+        (str(r.id), _local(r.at), r.page, str(_count(r.snapshot["tree"])),
+         (r.snapshot["tree"].get("content") or "").split("\n")[0][:60])
+        for r in records
+    ]
+    widths = [max(len(row[i]) for row in (header, *rows)) for i in range(len(header))]
+    for row in (header, *rows):
+        print("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+    return 0
 
 
 def _app_config() -> AppCfg:
@@ -325,6 +374,12 @@ def _parser() -> argparse.ArgumentParser:
 
     audit = commands.add_parser("audit", help="the latest writes from the app (no content)")
     audit.add_argument("-n", "--limit", type=int, default=50, help="how many, newest first (default 50)")
+
+    trash = commands.add_parser("trash", help="blocks deleted from the app, to put back by hand")
+    trash.add_argument("-n", "--limit", type=int, default=20, help="how many, newest first (default 20)")
+    trash_actions = trash.add_subparsers(dest="trash_action")
+    show = trash_actions.add_parser("show", help="one deleted block as Logseq text")
+    show.add_argument("id", type=int, help="its ID from `kvali trash`")
     return parser
 
 
@@ -363,10 +418,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     print(f"state: {store.path}", file=sys.stderr)
 
-    action = args.command if args.command in ("audit", "pair") else (args.action or "list")
+    action = args.command if args.command in ("audit", "pair", "trash") else (args.action or "list")
     try:
         if action == "pair":
             return _pair(store, args)
+        if action == "trash":
+            return _trash(store, args)
         if action == "audit":
             _print_writes(store.recent_writes(args.limit))
             return 0
