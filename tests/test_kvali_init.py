@@ -670,9 +670,12 @@ def test_busy_ports_stop_before_tailscale_or_files(capsys, world, monkeypatch) -
     assert world.ran(TS) == [] and not world.config.exists() and not world.env.exists()
 
 
-def test_a_running_server_without_the_service_step_still_pairs(capsys, world) -> None:
-    world.app_api_up = True  # started by hand
+def test_a_server_started_with_other_settings_gets_no_pairing_code(capsys, world) -> None:
+    world.app_api_up = True  # e.g. logseq-mcp in Docker, with its own state
     code, out, _ = init(capsys, world, "--yes", "--no-service", "--public-url", "https://kvali.example.com")
+    assert code == 0
+    assert "kvali://" not in out and "restart it with" in out
+    code, out, _ = init(capsys, world, "--yes", "--no-service")  # settings unchanged since
     assert code == 0
     assert _link(out)["url"] == "https://kvali.example.com"
 
@@ -693,7 +696,33 @@ def test_init_takes_no_env_file_flag(capsys, world, tmp_path) -> None:
 
 
 def test_systemd_unit_escapes_and_has_a_path(monkeypatch, world) -> None:
-    world.programs["rg"] = "/home/u/.cargo/bin/rg"
+    world.programs["rg"] = "/home/u/$x/bin/rg"
     unit = wizard.systemd_unit(Path("/opt/a 100%/bin/mcp-server-logseq"), Path("/home/u/$cfg/env"))
     assert 'ExecStart="/opt/a 100%%/bin/mcp-server-logseq" --env-file "/home/u/$$cfg/env"' in unit
-    assert 'Environment="PATH=/home/u/.cargo/bin:' in unit
+    assert 'Environment="PATH=/home/u/$x/bin:' in unit  # Environment= does not expand $
+
+def test_force_keeps_added_lines_as_they_were(capsys, world) -> None:
+    assert init(capsys, world, *QUIET)[0] == 0
+    with world.env.open("a") as fh:
+        fh.write("export MY_PATH=${HOME}/x   # mine\n")
+    assert init(capsys, world, *QUIET, "--force")[0] == 0
+    assert "export MY_PATH=${HOME}/x   # mine" in world.env.read_text().splitlines()
+
+
+def test_a_rerun_corrects_the_settings_the_wizard_owns(capsys, world) -> None:
+    assert init(capsys, world, *QUIET)[0] == 0
+    text = world.env.read_text()
+    world.env.write_text(text.replace("LOGSEQ_MCP_TRANSPORT=streamable-http", "LOGSEQ_MCP_TRANSPORT=stdio")
+                         .replace(f"LOGSEQ_MCP_CONFIG={world.config}", "LOGSEQ_MCP_CONFIG=/elsewhere.toml"))
+    code, out, _ = init(capsys, world, *QUIET)
+    assert code == 0
+    env = dotenv_values(world.env)
+    assert env["LOGSEQ_MCP_TRANSPORT"] == "streamable-http"
+    assert env["LOGSEQ_MCP_CONFIG"] == str(world.config)
+
+
+def test_force_takes_a_new_public_url(capsys, world) -> None:
+    assert init(capsys, world, *QUIET, "--public-url", "https://a.example.com")[0] == 0
+    code, out, _ = init(capsys, world, *QUIET, "--force", "--public-url", "https://b.example.com")
+    assert code == 0 and "is not used" not in out
+    assert load_config(world.config).app.public_url == "https://b.example.com"

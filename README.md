@@ -107,7 +107,9 @@ It asks before each change to the system. Run it again any time:
 - it pairs another phone.
 
 `--force` rewrites both files from scratch. The old ones are kept as timestamped
-backups. The MCP token, the ports and lines you added to `env` carry over.
+backups. The MCP token, the ports and lines you added to `env` carry over. A
+backup of `env` holds the old secrets (owner-only, like `env`): delete it once
+you no longer need it.
 
 Flags:
 

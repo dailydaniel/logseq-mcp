@@ -390,8 +390,16 @@ public_url = {toml_str(public_url)}
 """
 
 
-def env_text(values: dict[str, str], extra: dict[str, str], today: str) -> str:
-    """The env file: the server's settings, then lines kept from an older file."""
+def env_key(line: str) -> Optional[str]:
+    """The variable an env file line sets, or None (a comment, a blank line)."""
+    text = line.strip()
+    if not text or text.startswith("#") or "=" not in text:
+        return None
+    return text.split("=", 1)[0].strip().removeprefix("export ").strip() or None
+
+
+def env_text(values: dict[str, str], extra: list[str], today: str) -> str:
+    """The env file: the server's settings, then lines kept as they were from an older file."""
     lines = [
         f"# logseq-mcp settings and secrets, written by `kvali init` on {today}.",
         "# Owner-only: never commit or share this file. The server reads it",
@@ -411,8 +419,8 @@ def env_text(values: dict[str, str], extra: dict[str, str], today: str) -> str:
         lines.append(f"{name}={env_value(name, value)}")
     if extra:
         lines.append("# Kept from the previous file:")
-        lines += [f"{name}={env_value(name, value)}" for name, value in extra.items()]
-    if tailscale.ENV_CLIENT_ID not in extra:
+        lines += extra
+    if tailscale.ENV_CLIENT_ID not in {env_key(line) for line in extra}:
         lines += [
             "# Optional: a Tailscale OAuth client (scopes auth_keys, devices:core) puts a",
             "# one-time Tailscale key in the pairing QR, so the phone needs no Tailscale app.",
@@ -477,6 +485,7 @@ _EMPTY_URL = re.compile(r'^public_url = ""[ \t]*$', re.MULTILINE)
 def set_public_url(config: Path, url: str) -> bool:
     """Fill the empty `public_url = ""` line a wizard-written config has; False when
     there is no such single line (a config written by hand)."""
+    config = config.resolve()  # a symlinked file stays a symlink
     text = config.read_text(encoding="utf-8")
     if len(_EMPTY_URL.findall(text)) != 1:
         return False
@@ -554,9 +563,12 @@ def systemd_path() -> Path:
     return Path(base) / "systemd" / "user" / SYSTEMD_UNIT
 
 
-def _systemd_quote(value: str) -> str:
-    """A quoted word for a unit file: C escapes, and % and $ doubled."""
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+def _systemd_quote(value: str, *, dollar: bool = True) -> str:
+    """A quoted word for a unit file: C escapes, % doubled, and $ doubled where systemd
+    expands it (ExecStart=, not Environment=)."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    if dollar:
+        escaped = escaped.replace("$", "$$")
     return f'"{escaped}"'
 
 
@@ -565,7 +577,7 @@ def systemd_unit(program: Path, env_file: Path) -> str:
         "[Unit]\n"
         "Description=logseq-mcp: MCP server and the Kvali App API\n\n"
         "[Service]\n"
-        f"Environment={_systemd_quote('PATH=' + ':'.join(_service_path()))}\n"
+        f"Environment={_systemd_quote('PATH=' + ':'.join(_service_path()), dollar=False)}\n"
         f"ExecStart={_systemd_quote(str(program))} --env-file {_systemd_quote(str(env_file))}\n"
         "Restart=on-failure\n"
         "RestartSec=10\n\n"
@@ -945,7 +957,13 @@ def _init(args: argparse.Namespace) -> int:
         if not args.force:
             say(f"Using {config_path}.")
     current = old_app.public_url if old_app else ""
-    if current:
+    if args.public_url and (args.force or not current):
+        try:
+            url_for_phone = public_url(args.public_url)
+        except Failed as exc:
+            raise SetupError(str(exc)) from None
+        say(f"The address for the phone: {url_for_phone}")
+    elif current:
         url_for_phone = current
         say(f"The address for the phone: {current}")
         if args.public_url:
@@ -955,12 +973,6 @@ def _init(args: argparse.Namespace) -> int:
                 differs = True
             if differs:
                 say(f"--public-url is not used: the config has one; change [app] public_url in {config_path}.")
-    elif args.public_url:
-        try:
-            url_for_phone = public_url(args.public_url)
-        except Failed as exc:
-            raise SetupError(str(exc)) from None
-        say(f"The address for the phone: {url_for_phone}")
     else:
         url_for_phone = _ask_public_url(ask, app_port)
 
@@ -1010,18 +1022,19 @@ def _init(args: argparse.Namespace) -> int:
         "LOGSEQ_MCP_STATE_DIR": str(state_dir),
     }
     if not env_exists or args.force:
-        extra = {k: v for k, v in existing.items() if k not in values}
+        old_lines = env_path.read_text(encoding="utf-8").splitlines() if env_exists else []
+        extra = [line for line in old_lines if env_key(line) and env_key(line) not in values]
         backup = write_file(env_path, env_text(values, extra, today), mode=0o600)
         say(f"✓ secrets: {env_path} (owner-only)" + (f" (the old one: {backup.name})" if backup else ""))
         if existing.get("LOGSEQ_MCP_HTTP_TOKEN"):
             say("  The MCP token is the same as before: agents keep working.")
         changed = True
     else:
+        owned = ("LOGSEQ_API_URL", "LOGSEQ_API_TOKEN", "LOGSEQ_MCP_TRANSPORT", "LOGSEQ_MCP_CONFIG")
         updates = {
             name: values[name]
             for name in REQUIRED_ENV
-            if (name in ("LOGSEQ_API_URL", "LOGSEQ_API_TOKEN") and existing.get(name) != values[name])
-            or not existing.get(name)
+            if (name in owned and existing.get(name) != values[name]) or not existing.get(name)
         }
         if updates:
             update_env(env_path, updates)
@@ -1039,9 +1052,15 @@ def _init(args: argparse.Namespace) -> int:
     running = False
     failed = False
     if not service:
-        running = wait_for_app_api(app_port, tries=1)
-        if running:
-            say(f"✓ a server answers on 127.0.0.1:{app_port}" + (" (restart it to use the new settings)" if changed else ""))
+        answers = wait_for_app_api(app_port, tries=1)
+        # Pair only with the settings it already had: a server started with other ones (one in
+        # Docker, say) may read another state dir, and a code written here would never work.
+        running = answers and not changed
+        if answers and changed:
+            say(f"A server answers on 127.0.0.1:{app_port}: restart it with {env_path} "
+                "(the settings changed), then: kvali pair --name iPhone")
+        elif answers:
+            say(f"✓ a server answers on 127.0.0.1:{app_port}")
         elif args.no_service:
             say(f"Start it yourself: {manual}")
         else:
@@ -1056,7 +1075,7 @@ def _init(args: argparse.Namespace) -> int:
             else:
                 question = f"The server ({how}) does not answer. Restart it?"
         elif ours:
-            question = "Restart the server to use the new settings?"
+            question = f"Restart the server to use the new settings ({env_path})?"
         else:
             question = f"Start the server now and at every login ({how})?"
         if question and ask.confirm(question):
