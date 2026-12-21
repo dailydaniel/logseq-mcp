@@ -12,11 +12,13 @@ Run it where the server runs, with the same `LOGSEQ_MCP_STATE_DIR` (in Docker:
 endpoint on purpose: a stolen phone must not be able to revoke the other devices.
 
 `pair` prints `kvali://pair?v=1&url=…&code=…&key=…` and a QR of it on stdout:
-a one-time code the app exchanges for a token (`POST /app/v1/pair`) and a
-one-time Tailscale auth key for the phone's node, minted through the OAuth
-client in `KVALI_TS_CLIENT_ID` / `KVALI_TS_CLIENT_SECRET` with the tag from
-`[app] tailscale_tag`. `--no-key` leaves the key out (the phone is already in
-the tailnet). The URL is `--url` or `[app] public_url` from the config
+a one-time code the app exchanges for a token (`POST /app/v1/pair`) and, when a
+Tailscale OAuth client is set (`KVALI_TS_CLIENT_ID` and
+`KVALI_TS_CLIENT_SECRET`), a one-time Tailscale auth key for the phone's node
+with the tag from `[app] tailscale_tag`. Without the client the link has no
+key and the phone reaches the URL by itself (an HTTPS address with a publicly
+trusted certificate); a `*.ts.net` URL then needs `--no-key` (the Tailscale app
+on the phone), since there the missing client is more likely a mistake. The URL is `--url` or `[app] public_url` from the config
 (`LOGSEQ_MCP_CONFIG`). `revoke` also removes the phone's node when it can: an
 OAuth client is set, the phone sent its tailnet address when it paired, and no
 other active device was paired from that address.
@@ -119,7 +121,8 @@ def public_url(value: str) -> str:
     raw = value.strip()
     if not raw:
         raise Failed(
-            "no public URL: pass --url https://<server>.<tailnet>.ts.net or set "
+            "no public URL: pass --url with the server's HTTPS address (e.g. "
+            "https://<server>.<tailnet>.ts.net or https://kvali.example.com) or set "
             "[app] public_url in the config (LOGSEQ_MCP_CONFIG)"
         )
     parts = urlsplit(raw if "://" in raw else f"https://{raw}")
@@ -129,15 +132,15 @@ def public_url(value: str) -> str:
         raise Failed(f"public URL {value!r} has a bad port") from None
     if parts.scheme.lower() != "https":
         raise Failed(
-            f"public URL {value!r} must be https:// (the app reaches the server "
-            "through tailscale serve)"
+            f"public URL {value!r} must be https:// (the app talks to the server "
+            "over HTTPS only)"
         )
     if not parts.hostname or "@" in parts.netloc:
         raise Failed(f"public URL {value!r} has no host")
     if parts.path not in ("", "/") or parts.query or parts.fragment:
         raise Failed(
             f"public URL {value!r} must be the server's address alone, e.g. "
-            "https://server.example.ts.net (the app adds /app/v1)"
+            "https://kvali.example.com (the app adds /app/v1)"
         )
     return f"https://{parts.netloc.lower()}"
 
@@ -147,6 +150,20 @@ def pair_link(url: str, code: str, key: Optional[str]) -> str:
     if key is not None:
         link += f"&key={quote(key, safe='')}"
     return link
+
+
+def _is_tailnet(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host == "ts.net" or host.endswith(".ts.net")
+
+
+def _keyless_note(url: str) -> str:
+    """Why a link has no key though `--no-key` wasn't given, and what the phone needs."""
+    return (
+        f"No Tailscale OAuth client ({tailscale.ENV_CLIENT_ID}, {tailscale.ENV_CLIENT_SECRET}): "
+        f"the link has no Tailscale key, so the phone reaches {url} by itself (HTTPS with a "
+        "publicly trusted certificate)."
+    )
 
 
 def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
@@ -159,18 +176,29 @@ def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
     app = _app_config()
     url = public_url(args.url if args.url is not None else app.public_url)
 
-    if args.no_key:
-        pairing, code = store.add_pairing(name, platform, ttl=args.ttl)
-        key = None
-    else:
-        client = tailscale.from_env()
-        if client is None:
+    client = None if args.no_key else tailscale.from_env()
+    if client is None and not args.no_key:
+        if tailscale.env_half_set():
+            raise Failed(
+                f"only one of {tailscale.ENV_CLIENT_ID} and {tailscale.ENV_CLIENT_SECRET} "
+                "is set: set both to put a one-time Tailscale key in the link, or neither "
+                "(the phone then reaches the server by itself)"
+            )
+        if _is_tailnet(url):
+            # A tailnet address without the client is most likely a shell without the
+            # variables: refuse, as before, rather than hand out a link the phone can't use.
             raise Failed(
                 f"no Tailscale OAuth client: set {tailscale.ENV_CLIENT_ID} and "
                 f"{tailscale.ENV_CLIENT_SECRET} (scope auth_keys, allowed {app.tailscale_tag}) "
                 "to put a one-time auth key in the QR, or pass --no-key if the phone "
                 "is already in your tailnet (the Tailscale app)"
             )
+    if client is None:
+        pairing, code = store.add_pairing(name, platform, ttl=args.ttl)
+        key = None
+        if not args.no_key:
+            print(_keyless_note(url), file=sys.stderr)
+    else:
         with client:
             try:
                 key, key_id = client.create_auth_key(app.tailscale_tag, args.ttl)
@@ -208,6 +236,8 @@ def _revoke(store: DeviceStore, device_id: str) -> int:
     )
     pairing = store.pairing_for_device(device.id)
     ip = pairing.tailnet_ip if pairing else None
+    if ip is None and (pairing is None or pairing.ts_key_id is None):
+        return 0  # no key from `kvali pair`: the app made no tailnet node of its own
     others = [d for d in store.active_devices_with_ip(ip) if d.id != device.id] if ip else []
     if others:
         names = ", ".join(f"{d.id} {d.name!r}" for d in others)
@@ -219,7 +249,7 @@ def _revoke(store: DeviceStore, device_id: str) -> int:
     client = tailscale.from_env() if ip else None
     if client is None:
         why = (
-            "(its tailnet address is unknown: it was not paired, or the app did not send it)"
+            "(its tailnet address is unknown: the app did not send it)"
             if not ip
             else f"(set {tailscale.ENV_CLIENT_ID} and {tailscale.ENV_CLIENT_SECRET} to have "
             "revoke remove it)"
@@ -269,7 +299,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     pair.add_argument(
         "--no-key", action="store_true",
-        help="no Tailscale auth key in the link: the phone is already in the tailnet",
+        help=(
+            "no Tailscale auth key in the link even with an OAuth client set: the phone "
+            "reaches the server by itself (the Tailscale app, or a public HTTPS address)"
+        ),
     )
 
     devices = commands.add_parser("devices", help="list, add or revoke devices")

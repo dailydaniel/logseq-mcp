@@ -142,9 +142,11 @@ ALL_TABS: tuple[str, ...] = ("today", "tasks", "cards", "agents", "search")
 class AppCfg(_Section):
     """The App API: pairing, and what the app shows.
 
-    `public_url` is the server's address as the phone reaches it (the
-    `tailscale serve` HTTPS name); `tailscale_tag` is the tag the phone's node
-    gets from its one-time auth key, and the only tag revoke ever removes.
+    `public_url` is the server's HTTPS address as the phone reaches it (a
+    `tailscale serve` name, or the owner's own address with a publicly trusted
+    certificate); `tailscale_tag` is the tag the phone's node gets from its
+    one-time auth key (only with a Tailscale OAuth client), and the only tag
+    revoke ever removes.
     `tabs` are the app's sections that are on (the app keeps its own order).
     """
 

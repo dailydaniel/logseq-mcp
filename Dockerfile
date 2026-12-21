@@ -13,8 +13,10 @@
 #   -e LOGSEQ_MCP_APP_PORT=8001 -e LOGSEQ_MCP_APP_HOST=0.0.0.0 \
 #   -p 127.0.0.1:8001:8001 -v /path/to/state-dir:/state
 # 0.0.0.0 is inside the container only; publish it on the host's 127.0.0.1 and
-# put `tailscale serve` in front. Device tokens live in /state: without the
-# volume they are lost when the container is recreated.
+# put an HTTPS front before it: `tailscale serve`, or a reverse proxy or tunnel
+# with a publicly trusted certificate (forward only this port, never 8000).
+# Device tokens live in /state: without the volume they are lost when the
+# container is recreated.
 #
 # Example:
 #   docker build -t logseq-mcp .

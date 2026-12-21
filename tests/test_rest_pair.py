@@ -244,12 +244,44 @@ def test_pair_without_a_url_fails_clearly(capsys, state) -> None:
     assert pairings(state) == []
 
 
-def test_pair_without_an_oauth_client_names_both_ways_out(capsys, state) -> None:
+def test_pair_without_an_oauth_client_gives_a_keyless_link_and_says_why(capsys, state) -> None:
+    """No OAuth env: no Tailscale call (the autouse transport fails on any), no key."""
+    code, out, err = pair(capsys, state, "--url", "https://kvali.example.com")
+    assert code == 0
+    assert set(params(link_of(out))) == {"v", "url", "code"}
+    assert params(link_of(out))["url"] == "https://kvali.example.com"
+    assert tailscale.ENV_CLIENT_ID in err and tailscale.ENV_CLIENT_SECRET in err
+    assert "reaches https://kvali.example.com by itself" in err
+    assert "publicly trusted certificate" in err and "Tailscale app" not in err
+    assert "joins your tailnet" not in err
+    [row] = pairings(state)
+    assert row["ts_key_id"] is None
+
+
+def test_a_tailnet_url_without_an_oauth_client_fails_as_before(capsys, state) -> None:
+    """Most likely a shell without the variables: no link the phone can't use."""
     code, out, err = pair(capsys, state, "--url", URL)
     assert code == 1 and out == ""
     assert tailscale.ENV_CLIENT_ID in err and tailscale.ENV_CLIENT_SECRET in err
     assert "--no-key" in err
     assert pairings(state) == []
+
+
+def test_no_key_by_choice_says_nothing_about_a_client(capsys, state) -> None:
+    code, _, err = pair(capsys, state, "--url", URL, "--no-key")
+    assert code == 0 and tailscale.ENV_CLIENT_ID not in err
+
+
+@pytest.mark.parametrize("which", ["id", "secret"])
+def test_half_an_oauth_client_is_an_error(capsys, state, monkeypatch, which) -> None:
+    var = tailscale.ENV_CLIENT_ID if which == "id" else tailscale.ENV_CLIENT_SECRET
+    monkeypatch.setenv(var, "set")
+    code, out, err = pair(capsys, state, "--url", URL)
+    assert code == 1 and out == ""
+    assert "only one of" in err and "set both" in err
+    assert pairings(state) == []
+    # --no-key asks for no key at all: the half-set client doesn't matter.
+    assert pair(capsys, state, "--url", URL, "--no-key")[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -666,16 +698,32 @@ def test_revoke_without_an_oauth_client_prints_the_manual_hint(capsys, state) ->
     assert "admin console" in out and tailscale.ENV_CLIENT_ID in out
 
 
-@pytest.mark.parametrize("how", ["paired without an address", "added by hand"])
-def test_revoke_without_a_tailnet_address_prints_the_manual_hint(capsys, state, fake, how) -> None:
+def test_revoke_of_a_keyed_pairing_without_an_address_prints_the_manual_hint(
+    capsys, state, fake
+) -> None:
+    """The app joined with a key but did not send its address: a node exists somewhere."""
+    store = DeviceStore(state)
+    _, code = store.add_pairing("iPhone", ts_key_id="k123")
+    device, token = store.redeem_pairing(code, tailnet_ip=None)
+    code, out, _ = run(capsys, "--state-dir", str(state), "devices", "revoke", device.id)
+    assert code == 0 and store.authenticate(token) is None
+    assert "admin console" in out and "address is unknown" in out
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("how", ["paired without a key", "added by hand"])
+def test_revoke_of_a_device_without_a_node_says_nothing_about_tailscale(
+    capsys, state, fake, how
+) -> None:
     if how == "added by hand":
         store = DeviceStore(state)
         device, token = store.add("iPhone")
     else:
         store, device, token = paired_device(state, tailnet_ip=None)
-    code, out, _ = run(capsys, "--state-dir", str(state), "devices", "revoke", device.id)
+    code, out, err = run(capsys, "--state-dir", str(state), "devices", "revoke", device.id)
     assert code == 0 and store.authenticate(token) is None
-    assert "admin console" in out and "address is unknown" in out
+    assert "Revoked" in out
+    assert "tailnet" not in out + err and "admin console" not in out + err
     assert fake.requests == []
 
 

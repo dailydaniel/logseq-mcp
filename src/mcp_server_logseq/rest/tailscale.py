@@ -1,5 +1,6 @@
 """The few Tailscale API calls `kvali` makes, through a Tailscale OAuth client.
 
+All optional: without an OAuth client, `kvali pair` puts no key in the link.
 `kvali pair` mints a one-time, pre-approved auth key with the app's tag;
 `kvali devices revoke` removes the phone's node. The OAuth client's id and
 secret come from the environment (`KVALI_TS_CLIENT_ID`,
@@ -38,6 +39,13 @@ def normalize_ip(value: str) -> Optional[str]:
         return str(ipaddress.ip_address(value.strip()))
     except ValueError:
         return None
+
+
+def env_half_set() -> bool:
+    """Exactly one of the two OAuth variables is set: a mistake, not a choice."""
+    return bool(os.getenv(ENV_CLIENT_ID, "").strip()) != bool(
+        os.getenv(ENV_CLIENT_SECRET, "").strip()
+    )
 
 
 def from_env() -> Optional["Tailscale"]:

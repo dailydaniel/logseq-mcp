@@ -59,10 +59,11 @@ agent_exclude = []
 # them (#_work/archive/...).
 # archive = ["archive"]
 
-# App API pairing (`kvali pair`, `kvali devices revoke`). The OAuth client for
-# Tailscale comes from KVALI_TS_CLIENT_ID / KVALI_TS_CLIENT_SECRET, never from here.
+# App API pairing (`kvali pair`, `kvali devices revoke`). Tailscale is optional: its
+# OAuth client comes from KVALI_TS_CLIENT_ID / KVALI_TS_CLIENT_SECRET, never from here;
+# without it the pairing link has no Tailscale key.
 # [app]
-# public_url = "https://server.example.ts.net"   # the tailscale serve address
+# public_url = "https://server.example.ts.net"   # the server's HTTPS address: tailscale serve or your own
 # tailscale_tag = "tag:kvali-app"                # the phone's node tag (default)
 # tabs = ["today", "tasks", "cards", "agents", "search"]   # the app's sections that are on
 

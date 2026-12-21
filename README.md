@@ -202,32 +202,60 @@ content).
 
 ```bash
 mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001
-# App API: http://127.0.0.1:8001/app/v1 — put `tailscale serve` in front
+# App API: http://127.0.0.1:8001/app/v1 — put an HTTPS front before it (below)
 kvali pair --name "iPhone"    # prints a one-time link + QR for the app (valid 10 min)
-kvali pair --name "iPhone" --no-key   # the phone is already in the tailnet
+kvali pair --name "iPhone" --no-key   # no Tailscale key even with an OAuth client set
 kvali devices                 # list
-kvali devices revoke <id>     # the token stops working at once; the phone's node is removed
+kvali devices revoke <id>     # the token stops working at once; the phone's tailnet node, if any, is removed
 kvali devices add "iPhone"    # by hand, for development: prints a device token once
 kvali audit                   # the latest writes from the app: device, call, block, status
 ```
 
 `kvali pair` prints `kvali://pair?v=1&url=…&code=…&key=…` and its QR. The code
-is single-use, stored hashed, and the app exchanges it for a device token;
-`key` is a one-time, pre-approved Tailscale auth key tagged for the app. It is
-minted through a Tailscale OAuth client (scopes `auth_keys` and `devices:core`,
-allowed the app's tag) from `KVALI_TS_CLIENT_ID` and `KVALI_TS_CLIENT_SECRET`;
-`--no-key` needs neither. `revoke` uses the same client to remove the phone's
-node (only the one with the phone's address and the app's tag, and not while
-another active device was paired from that address); without it, remove the
-node in the admin console. A phone re-pairs from the same address only after
-its old device is revoked. The server's public URL and the tag come
-from the config (or `--url`):
+is single-use, stored hashed, and the app exchanges it for a device token. The
+server's HTTPS address comes from the config (or `--url`):
 
 ```toml
 [app]
-public_url = "https://server.example.ts.net"   # the tailscale serve address
-tailscale_tag = "tag:kvali-app"                # default
+public_url = "https://server.example.ts.net"   # or your own, e.g. https://kvali.example.com
+tailscale_tag = "tag:kvali-app"                # default; used only with Tailscale keys
 ```
+
+#### Reaching the App API from the phone
+
+The app talks HTTPS only, with a certificate the phone trusts: iOS refuses plain
+HTTP, and a self-signed certificate works only if you install and trust its CA
+on the phone by hand. Two ways:
+
+- **Tailscale.** `tailscale serve --bg --https=443 http://127.0.0.1:8001` on the
+  server; `public_url` is its `https://<server>.<tailnet>.ts.net` name. With a
+  Tailscale OAuth client (scopes `auth_keys` and `devices:core`, allowed the
+  app's tag) in `KVALI_TS_CLIENT_ID` and `KVALI_TS_CLIENT_SECRET`, `key` in the
+  link is a one-time, pre-approved auth key tagged for the app: the app becomes
+  its own tailnet node, no Tailscale app needed on the phone. `revoke` uses the
+  same client to remove that node (only the one with the phone's address and the
+  app's tag, and not while another active device was paired from that address);
+  without it, remove the node in the admin console. A phone re-pairs from the
+  same address only after its old device is revoked. Without the OAuth client
+  `kvali pair` refuses a `*.ts.net` URL (most likely the variables are missing
+  in that shell); `--no-key` makes a link without a key, for a phone with the
+  Tailscale app.
+- **Your own HTTPS address.** A reverse proxy or tunnel with a publicly trusted
+  certificate (for example Caddy with Let's Encrypt, or a Cloudflare Tunnel)
+  forwarding `https://kvali.example.com` to `http://127.0.0.1:8001`; `public_url`
+  is that address. No Tailscale variables: `kvali pair` puts no key in the link
+  and says so. The App API is then reachable from the internet, guarded by its
+  tokens: every call except `POST /app/v1/pair` needs a device token (256 random
+  bits); a pairing code is single-use, 128 random bits and lives 10 minutes
+  (`--ttl`); a revoked token stops working at once. Every device token is an
+  owner token — full read and write of the graph — so revoke a lost phone at
+  once. Forward only the App API port — never the MCP port (`8000`) or Logseq's
+  own API. A tunnel that ends TLS at its provider (a Cloudflare Tunnel does)
+  lets that provider see the traffic, tokens and notes included; a reverse proxy
+  on your own machine does not.
+
+Setting only one of the two Tailscale variables is an error, so a typo can't
+quietly turn into a link without a key.
 
 Env vars: `LOGSEQ_MCP_APP_PORT` (off when unset), `LOGSEQ_MCP_APP_HOST`
 (default `127.0.0.1`), `LOGSEQ_MCP_STATE_DIR` (devices, pairing codes and the
