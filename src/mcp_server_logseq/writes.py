@@ -74,6 +74,29 @@ MAX_BATCH_EDITS = 300
 VERIFY_DELAY = 1.5
 
 
+# A block's property drawer: the `key:: value` lines right after its first line.
+_PROP_LINE_RE = re.compile(r"^[ \t]*[^\s:]+::(?=[ \t]|$)")
+
+
+def _flush_drawer(content: str) -> str:
+    """Pure: the block's property drawer moved flush left.
+
+    insertBatchBlock merges our own properties (`id::`, `agent::`) into a drawer
+    written flush left. With the drawer indented, as its lines look in the .md
+    file (`"text\\n  why:: x"`), Logseq drops them: the block lands under another
+    uuid and unsigned, and the read-back reports it missing. Only the run of
+    property lines right after the first line is touched (or from the first line,
+    for a properties-only block); a fenced code block is left alone."""
+    lines = content.split("\n")
+    if lines[0].lstrip().startswith("```"):
+        return content
+    i = 0 if _PROP_LINE_RE.match(lines[0]) else 1
+    while i < len(lines) and _PROP_LINE_RE.match(lines[i]):
+        lines[i] = lines[i].lstrip(" \t")
+        i += 1
+    return "\n".join(lines)
+
+
 def _normalize_tree(node: Any, depth: int = 0) -> dict:
     """A block tree as the caller sends it -> {"content", "children"}.
 
@@ -96,7 +119,7 @@ def _normalize_tree(node: Any, depth: int = 0) -> dict:
     if not isinstance(children, list):
         raise WriteError("'children' must be a list of blocks")
     return {
-        "content": content,
+        "content": _flush_drawer(content),
         "children": [_normalize_tree(c, depth + 1) for c in children],
     }
 
@@ -222,7 +245,9 @@ async def write_note(
         if missing:
             raise WriteError(
                 f"{len(missing)} of {len(block_uuids)} blocks are not on {name!r} after "
-                f"the write (first missing: {missing[0]}); re-read the page and add what is missing"
+                f"the write under the uuids this call minted (first missing: {missing[0]}); "
+                "re-read the page before adding anything — a block may be there under "
+                "another uuid, without its id:: and agent::"
             )
 
     result = {
