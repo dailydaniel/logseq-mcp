@@ -41,10 +41,10 @@ def test_meta_answers_a_paired_device(client, store) -> None:
     assert cfg["tabs"] == ["today", "tasks", "cards", "agents", "search"]
     assert cfg["work"] == {"namespace": "_work", "archive": ["archive"], "exclude": []}
     assert cfg["agents"] == {"namespace": "_agents", "write_prefix": "byAgent"}
-    assert cfg["plans"] == {"tag": "_week_plan", "section_prefix": "_"}
+    assert cfg["plans"] == {"tag": "_week_plan", "section_prefix": "_", "soon_days": 7}
     assert cfg["tasks"] == {"category_prefix": "_"}
     assert cfg["cards"] == {"deck_root": "byAgent/cards"}
-    assert set(cfg["features"]) == {"plans", "now", "worklog"}
+    assert set(cfg["features"]) == {"plans", "now", "worklog", "soon"}
 
 
 def test_the_bearer_scheme_is_case_insensitive(client, store) -> None:

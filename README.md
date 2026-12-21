@@ -139,7 +139,7 @@ full annotated example.
 | `[worklog]` | `enabled`, `namespace`, `root_block`, `exclude`, `agent_namespace`, `agent_exclude` — the worklog channel; `archive` (default `["archive"]`) — past projects: the app lists them last, `add_journal_tasks` adds nothing under them |
 | `[memory]` | `max_pins` (default 10), `context_chars` (default 6000), `shared_page`, `notes` — agent memory, see [docs/memory.md](docs/memory.md) |
 | `[app]` | `public_url`, `tailscale_tag` (default `tag:kvali-app`) — for `kvali pair`; `tabs` — the app's sections that are on (default all: `today`, `tasks`, `cards`, `agents`, `search`) |
-| `[plans]` | week plans in the App API: `tag` (default `_week_plan`), `title` (default `plan for week {d}/{mm}/{yy}`; fields `{d}` `{dd}` `{m}` `{mm}` `{yy}` `{yyyy}`), `section_prefix` (default `_`) — on when the `week_plan` query is configured |
+| `[plans]` | week plans in the App API: `tag` (default `_week_plan`), `title` (default `plan for week {d}/{mm}/{yy}`; fields `{d}` `{dd}` `{m}` `{mm}` `{yy}` `{yyyy}`), `section_prefix` (default `_`) — on when the `week_plan` query is configured; without it the app shows the default plan: DOING/NOW and what is coming up within `soon_days` (default 7) |
 | `[cards]` | `deck_root` — the namespace the app titles decks without (default `<agent_write_prefix>/cards`) |
 | `[queries.<name>]` | a named query: `file`/inline `query`, `register_as_tool`, … |
 

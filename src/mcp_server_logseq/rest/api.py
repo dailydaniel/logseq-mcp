@@ -174,11 +174,13 @@ def app_config(cfg: AppConfig) -> dict:
             "plans": cfg.queries.get("week_plan") is not None,
             "now": cfg.queries.get("now") is not None,
             "worklog": bool(cfg.worklog and cfg.worklog.enabled),
+            # 0.27: no week plan → /today sends `soon`, the default plan
+            "soon": cfg.queries.get("week_plan") is None,
         },
         "work": {"namespace": worklog.namespace, "archive": list(worklog.archive),
                  "exclude": list(worklog.exclude)},
         "agents": {"namespace": worklog.agent_namespace, "write_prefix": prefix},
-        "plans": {"tag": plans.tag, "section_prefix": plans.section_prefix},
+        "plans": {"tag": plans.tag, "section_prefix": plans.section_prefix, "soon_days": plans.soon_days},
         "tasks": {"category_prefix": cfg.tasks.category_prefix},
         "cards": {"deck_root": getattr(cfg, "cards", CardsCfg()).deck_root or f"{prefix}/cards"},
     }

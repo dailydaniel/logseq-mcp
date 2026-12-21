@@ -128,10 +128,10 @@ def test_meta_tells_the_app_the_configured_names(tmp_path) -> None:
     body = make_api(tmp_path, FakeLogseq(), cfg).get("/app/v1/meta").json()
     assert body["config"] == {
         "tabs": ["today", "tasks", "search"],
-        "features": {"plans": True, "now": False, "worklog": True},
+        "features": {"plans": True, "now": False, "worklog": True, "soon": False},
         "work": {"namespace": "jobs", "archive": ["old", "done"], "exclude": ["old"]},
         "agents": {"namespace": "registry", "write_prefix": "bots"},
-        "plans": {"tag": "plan", "section_prefix": "c-"},
+        "plans": {"tag": "plan", "section_prefix": "c-", "soon_days": 7},
         "tasks": {"category_prefix": "c-"},
         "cards": {"deck_root": "decks"},
     }
@@ -141,7 +141,7 @@ def test_the_deck_root_follows_the_write_prefix_when_unset(tmp_path) -> None:
     cfg = load_config(write_config(tmp_path, '[write]\nagent_write_prefix = "bots"'))
     body = make_api(tmp_path, FakeLogseq(), cfg).get("/app/v1/meta").json()
     assert body["config"]["cards"] == {"deck_root": "bots/cards"}
-    assert body["config"]["features"] == {"plans": False, "now": False, "worklog": False}
+    assert body["config"]["features"] == {"plans": False, "now": False, "worklog": False, "soon": True}
 
 
 # -- plans and categories under other names ------------------------------------------

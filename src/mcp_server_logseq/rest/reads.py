@@ -39,6 +39,13 @@ from .blocks import (
 OPEN_MARKERS = ("TODO", "DOING", "NOW", "LATER", "WAITING")
 _REF_ONLY_RE = re.compile(r"^\(\(([0-9a-fA-F-]{36})\)\)$")
 _PLAN_DAYS_TRIED = 4
+_RANK = {"A": 0, "B": 1, "C": 2}
+# The default plan's "soon": at most this many tasks, of which up to _SOON_WRITTEN undated
+# ones written lately keep their place however many dated ones there are.
+_SOON_MAX = 50
+_SOON_WRITTEN = 15
+# What the default plan's "now" holds when the `now` query is not configured.
+_NOW_MARKERS = ("DOING", "NOW")
 
 
 def _plan_days_query(tag: str) -> str:
@@ -485,6 +492,14 @@ class Reader:
             raise BadRequest("priority must be A, B or C")
         if area not in (None, "", "work", "personal"):
             raise BadRequest("area must be work or personal")
+        tasks = await self._task_list(markers, prio, project, area)
+        return {"tasks": tasks, "resolved": await self.resolved(tasks)}
+
+    async def _task_list(
+        self, markers: list[str], prio: Optional[str], project: Optional[str], area: Optional[str],
+    ) -> list[dict]:
+        """`GET /tasks`' list: visible tasks with these markers, with area, project and
+        category, by priority, then date, page and uuid."""
         worklog = self.config.worklog or WorklogCfg()
         ns = canon_page_name(worklog.namespace)
         target = f"{ns}/{canon_page_name(project)}" if project and project.strip() else None
@@ -525,14 +540,13 @@ class Reader:
             task["category"] = None if task["area"] == "work" else self._category(names, meta, self.category_prefix)
             tasks.append(task)
 
-        rank = {"A": 0, "B": 1, "C": 2}
         tasks.sort(key=lambda t: (
-            rank.get(t["priority"] or "", 3),
+            _RANK.get(t["priority"] or "", 3),
             min(d for d in (t["scheduled"], t["deadline"], "9999-12-31") if d),
             (t["page"] or "").lower(),
             t["uuid"] or "",
         ))
-        return {"tasks": tasks, "resolved": await self.resolved(tasks)}
+        return tasks
 
     @property
     def plan_tag(self) -> str:
@@ -589,18 +603,59 @@ class Reader:
             except NotFound:
                 journal = None
         week_plan = await self._query_tasks("week_plan")
-        now = await self._query_tasks("now")
         plans = await self.plans()
         plan_tasks = [i["task"] for p in plans for i in p["items"] + [j for g in p["groups"] for j in g["items"]]]
-        return {
+        # The default plan (0.27): without the `now` query, DOING/NOW tasks; without the
+        # `week_plan` query, the tasks coming up soon.
+        has_now = self.config.queries.get("now") is not None
+        has_plan = self.config.queries.get("week_plan") is not None
+        open_tasks = [] if has_now and has_plan else await self._task_list(list(OPEN_MARKERS), None, None, None)
+        now = await self._query_tasks("now") if has_now else [t for t in open_tasks if t["marker"] in _NOW_MARKERS]
+        out = {
             "date": day.isoformat(),
             "journal": journal,
             "week_plan": week_plan,
             "plans": plans,
             "now": now,
-            "cards_due": await self.cards_due(),
-            "resolved": await self.resolved(week_plan + now + plan_tasks),
         }
+        soon: list[dict] = []
+        if not has_plan:
+            soon = self._soon(open_tasks, day, {t["uuid"] for t in now})
+            out["soon"] = soon
+        out["cards_due"] = await self.cards_due()
+        out["resolved"] = await self.resolved(week_plan + now + plan_tasks + soon)
+        return out
+
+    def _soon(self, tasks: list[dict], day: datetime.date, now: set) -> list[dict]:
+        """Open tasks coming up, other than those in `now`: dated within `[plans].soon_days`
+        of `day` or overdue, earliest first; then undated ones written on a journal page of
+        the last `soon_days` days, newest day first. At most _SOON_MAX: past that, the
+        oldest overdue ones go first, and up to _SOON_WRITTEN written ones always stay."""
+        days = getattr(self.config, "plans", PlansCfg()).soon_days
+        today = day.isoformat()
+        until = (day + datetime.timedelta(days=days)).isoformat()
+        since = (day - datetime.timedelta(days=days)).isoformat()
+        overdue, upcoming, written = [], [], []
+        for t in tasks:
+            if t["uuid"] in now:
+                continue
+            when = min((d for d in (t["scheduled"], t["deadline"]) if d), default=None)
+            if when is not None and when < today:
+                overdue.append((when, t))
+            elif when is not None and when <= until:
+                upcoming.append((when, t))
+            elif when is None and t["journal_day"] and since <= t["journal_day"] <= today:
+                written.append(t)
+        by_date = lambda p: (p[0], _RANK.get(p[1]["priority"] or "", 3))  # noqa: E731
+        overdue.sort(key=by_date)
+        upcoming.sort(key=by_date)
+        written.sort(key=lambda t: _RANK.get(t["priority"] or "", 3))
+        written.sort(key=lambda t: t["journal_day"], reverse=True)  # stable: newest day, then priority
+        room = _SOON_MAX - min(len(written), _SOON_WRITTEN)
+        upcoming = upcoming[:room]
+        overdue = overdue[len(overdue) - min(len(overdue), room - len(upcoming)):]  # the most recent ones
+        dated = [t for _, t in overdue + upcoming]
+        return dated + written[:_SOON_MAX - len(dated)]
 
     # -- week plan --------------------------------------------------------------
 
