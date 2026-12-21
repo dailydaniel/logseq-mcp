@@ -225,7 +225,7 @@ def main() -> None:
     config["token"] = token
     config["url"] = args.url or os.getenv("LOGSEQ_API_URL") or "http://localhost:12315"
 
-    cfg_path = Path(os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path())
+    cfg_path = Path(os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path()).expanduser()
     try:
         server.app_config = load_config(cfg_path)
     except ConfigError as exc:

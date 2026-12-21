@@ -403,7 +403,8 @@ def env_text(values: dict[str, str], extra: list[str], today: str) -> str:
     lines = [
         f"# logseq-mcp settings and secrets, written by `kvali init` on {today}.",
         "# Owner-only: never commit or share this file. The server reads it",
-        "# (mcp-server-logseq --env-file <this file>); so does `kvali`, by itself.",
+        "# (mcp-server-logseq --env-file <this file>); so does `kvali`: by itself at",
+        "# ~/.config/logseq-mcp/env, elsewhere with kvali --env-file <this file>.",
     ]
     notes = {
         "LOGSEQ_API_TOKEN": "# Logseq's HTTP API token (the server → Logseq).",
@@ -434,12 +435,14 @@ def update_env(path: Path, values: dict[str, str]) -> None:
     """Set `values` in an existing env file, keeping its other lines (owner-only)."""
     path = path.resolve()  # a symlinked file stays a symlink
     lines = path.read_text(encoding="utf-8").splitlines()
-    left = dict(values)
+    seen: set[str] = set()
     for i, line in enumerate(lines):
-        name = line.split("=", 1)[0].strip()
-        if "=" in line and name in left:
-            lines[i] = f"{name}={env_value(name, left.pop(name))}"
-    lines += [f"{name}={env_value(name, value)}" for name, value in left.items()]
+        name = env_key(line)
+        if name in values:  # every line that sets it: dotenv reads the last one
+            export = "export " if line.strip().startswith("export ") else ""
+            lines[i] = f"{export}{name}={env_value(name, values[name])}"
+            seen.add(name)
+    lines += [f"{name}={env_value(name, value)}" for name, value in values.items() if name not in seen]
     tmp = path.with_name(path.name + ".tmp")
     tmp.unlink(missing_ok=True)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -724,7 +727,10 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     init.add_argument("--public-url", help="the server's HTTPS address for the phone (skips the Tailscale step)")
     init.add_argument("--port", type=int, help=f"MCP port on 127.0.0.1 (default {DEFAULT_PORT})")
     init.add_argument("--app-port", type=int, help=f"App API port on 127.0.0.1 (default {DEFAULT_APP_PORT})")
-    init.add_argument("--config", help=f"config file (default {default_config_path()}); the env file is next to it")
+    init.add_argument(
+        "--config",
+        help=f"config file (default: LOGSEQ_MCP_CONFIG, else {default_config_path()}); the env file is next to it",
+    )
     init.add_argument("--no-service", action="store_true", help="don't start the server at login")
     init.add_argument("--no-pair", action="store_true", help="don't pair a phone now")
     init.add_argument("-y", "--yes", action="store_true", help="yes to every question (no prompts)")
@@ -892,9 +898,14 @@ def _init(args: argparse.Namespace) -> int:
         raise SetupError("not a terminal: run it in a terminal, or pass --yes")
     ask = Asker(args.yes)
     today = datetime.date.today().isoformat()
-    config_path = Path(args.config).expanduser() if args.config else default_config_path()
+    config_path = Path(args.config or os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path()).expanduser().absolute()
     env_path = config_path.with_name("env")
     env_exists = env_path.exists()
+    config_existed = config_path.exists()
+    from .cli import default_env_file
+
+    kvali = "kvali" if env_path == default_env_file() else f"kvali --env-file {shlex.quote(str(env_path))}"
+    pair_cmd = f"{kvali} pair --name iPhone"
     existing = read_env(env_path) if env_exists else {}
     port, app_port = _ports(args, existing, env_path)
     state_dir = _state_dir(args, existing, env_path)
@@ -1051,14 +1062,24 @@ def _init(args: argparse.Namespace) -> int:
     manual = f"mcp-server-logseq --env-file {shlex.quote(str(env_path))}"
     running = False
     failed = False
+    foreign = False
     if not service:
         answers = wait_for_app_api(app_port, tries=1)
         # Pair only with the settings it already had: a server started with other ones (one in
         # Docker, say) may read another state dir, and a code written here would never work.
         running = answers and not changed
-        if answers and changed:
+        foreign = answers and not env_exists
+        if foreign:
+            created = [env_path] + ([] if config_existed else [config_path])
+            say(
+                f"A server already answers on 127.0.0.1:{app_port}, started without the env file "
+                "just written (another setup, in Docker say), so no pairing here. If that server "
+                "is the one you use, what this run wrote is not needed: "
+                + " and ".join(shlex.quote(str(f)) for f in created) + "."
+            )
+        elif answers and changed:
             say(f"A server answers on 127.0.0.1:{app_port}: restart it with {env_path} "
-                "(the settings changed), then: kvali pair --name iPhone")
+                f"(the settings changed), then: {pair_cmd}")
         elif answers:
             say(f"✓ a server answers on 127.0.0.1:{app_port}")
         elif args.no_service:
@@ -1104,9 +1125,11 @@ def _init(args: argparse.Namespace) -> int:
     if not args.no_pair:
         step("The phone")
         if not url_for_phone:
-            say("Pair once the phone has an address: run kvali init again, or set [app] public_url and run kvali pair --name iPhone")
+            say(f"Pair once the phone has an address: run kvali init again, or set [app] public_url and run {pair_cmd}")
+        elif foreign:
+            say("Pair with the server that runs, from its own setup (kvali pair there).")
         elif not running:
-            say("Pair once the server runs: kvali pair --name iPhone")
+            say(f"Pair once the server runs: {pair_cmd}")
         elif not ask.confirm("Pair a phone now (Kvali app: scan the QR with the camera)?"):
             pair_later = True
         else:
@@ -1136,7 +1159,7 @@ def _init(args: argparse.Namespace) -> int:
     say("  (other harnesses: the same URL and bearer token, from the env file)")
     say("New agent: Kvali app → Agents → +, then paste the text it gives into the agent's session.")
     if pair_later:
-        say("A phone: kvali pair --name iPhone")
+        say(f"A phone: {pair_cmd}")
     if service:
         say(f"Restart after a config change: {restart_command()}")
         if PLATFORM.startswith("linux"):

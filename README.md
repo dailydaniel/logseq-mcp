@@ -75,9 +75,9 @@ flowchart LR
   (Settings → Features → *HTTP APIs server*, then start it from the 🔌 menu).
 - An **authorization token** created in the HTTP API server settings.
 
-## Quick start: agents and the Kvali app
+## Quick start
 
-On the Mac (or Linux machine) where Logseq runs:
+For your agents and the Kvali app, on the Mac (or Linux machine) where Logseq runs:
 
 1. In Logseq: Settings → Features → **HTTP APIs server** on; in the 🔌 menu
    start the server, tick its auto start and add an authorization token.

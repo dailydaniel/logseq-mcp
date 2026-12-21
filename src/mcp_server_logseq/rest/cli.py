@@ -112,7 +112,7 @@ def _print_writes(writes: list[WriteRecord]) -> None:
 
 
 def _app_config() -> AppCfg:
-    path = Path(os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path())
+    path = Path(os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path()).expanduser()
     try:
         return load_config(path).app
     except ConfigError as exc:
