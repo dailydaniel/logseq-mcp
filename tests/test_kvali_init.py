@@ -674,7 +674,7 @@ def test_a_server_started_with_other_settings_gets_no_pairing_code(capsys, world
     world.app_api_up = True  # e.g. logseq-mcp in Docker, with its own state
     code, out, _ = init(capsys, world, "--yes", "--no-service", "--public-url", "https://kvali.example.com")
     assert code == 0
-    assert "kvali://" not in out and "does not read them" in out
+    assert "kvali://" not in out and "already answers" in out and "no pairing here" in out
     code, out, _ = init(capsys, world, "--yes", "--no-service")  # settings unchanged since
     assert code == 0
     assert _link(out)["url"] == "https://kvali.example.com"
@@ -752,3 +752,29 @@ def test_pair_hints_name_the_env_file_unless_it_is_the_default(capsys, world, mo
     monkeypatch.setattr("mcp_server_logseq.rest.cli.default_env_file", lambda: world.env)
     out = init(capsys, world, *QUIET)[1]
     assert "A phone: kvali pair --name iPhone" in out
+
+
+def test_a_foreign_server_never_gets_its_own_config_called_unneeded(capsys, world) -> None:
+    world.config.parent.mkdir(parents=True)
+    world.config.write_text('[app]\npublic_url = "https://kvali.example.com"\n')
+    world.app_api_up = True  # its server, started by hand with this config
+    code, out, _ = init(capsys, world, "--yes", "--no-service")
+    assert code == 0
+    line = next(x for x in out.splitlines() if "already answers" in x)
+    assert str(world.env) in line and str(world.config) not in line
+    assert "kvali://" not in out and "Pair once the server runs" not in out
+
+
+def test_update_env_sets_every_line_of_the_variable(tmp_path) -> None:
+    env = tmp_path / "env"
+    env.write_text("export LOGSEQ_API_TOKEN=old\nOTHER=1\nLOGSEQ_API_TOKEN=new1\n")
+    wizard.update_env(env, {"LOGSEQ_API_TOKEN": "new2"})
+    assert dotenv_values(env)["LOGSEQ_API_TOKEN"] == "new2"
+    assert env.read_text() == "export LOGSEQ_API_TOKEN=new2\nOTHER=1\nLOGSEQ_API_TOKEN=new2\n"
+
+
+def test_a_relative_config_path_becomes_absolute(capsys, world, monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOGSEQ_MCP_CONFIG", "conf/config.toml")
+    assert main(["--state-dir", str(world.state), "init", *QUIET]) == 0
+    assert dotenv_values(tmp_path / "conf" / "env")["LOGSEQ_MCP_CONFIG"] == str(tmp_path / "conf" / "config.toml")

@@ -435,13 +435,14 @@ def update_env(path: Path, values: dict[str, str]) -> None:
     """Set `values` in an existing env file, keeping its other lines (owner-only)."""
     path = path.resolve()  # a symlinked file stays a symlink
     lines = path.read_text(encoding="utf-8").splitlines()
-    left = dict(values)
+    seen: set[str] = set()
     for i, line in enumerate(lines):
         name = env_key(line)
-        if name in left:
+        if name in values:  # every line that sets it: dotenv reads the last one
             export = "export " if line.strip().startswith("export ") else ""
-            lines[i] = f"{export}{name}={env_value(name, left.pop(name))}"
-    lines += [f"{name}={env_value(name, value)}" for name, value in left.items()]
+            lines[i] = f"{export}{name}={env_value(name, values[name])}"
+            seen.add(name)
+    lines += [f"{name}={env_value(name, value)}" for name, value in values.items() if name not in seen]
     tmp = path.with_name(path.name + ".tmp")
     tmp.unlink(missing_ok=True)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -897,9 +898,10 @@ def _init(args: argparse.Namespace) -> int:
         raise SetupError("not a terminal: run it in a terminal, or pass --yes")
     ask = Asker(args.yes)
     today = datetime.date.today().isoformat()
-    config_path = Path(args.config or os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path()).expanduser()
+    config_path = Path(args.config or os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path()).expanduser().absolute()
     env_path = config_path.with_name("env")
     env_exists = env_path.exists()
+    config_existed = config_path.exists()
     from .cli import default_env_file
 
     kvali = "kvali" if env_path == default_env_file() else f"kvali --env-file {shlex.quote(str(env_path))}"
@@ -1060,17 +1062,20 @@ def _init(args: argparse.Namespace) -> int:
     manual = f"mcp-server-logseq --env-file {shlex.quote(str(env_path))}"
     running = False
     failed = False
+    foreign = False
     if not service:
         answers = wait_for_app_api(app_port, tries=1)
         # Pair only with the settings it already had: a server started with other ones (one in
         # Docker, say) may read another state dir, and a code written here would never work.
         running = answers and not changed
-        if answers and not env_exists:
+        foreign = answers and not env_exists
+        if foreign:
+            created = [env_path] + ([] if config_existed else [config_path])
             say(
-                f"A server already answers on 127.0.0.1:{app_port}, started without these new "
-                "files (another setup, in Docker say): it does not read them. If that is the "
-                f"one you use, these files are not needed: delete {shlex.quote(str(env_path))} "
-                f"and {shlex.quote(str(config_path))}."
+                f"A server already answers on 127.0.0.1:{app_port}, started without the env file "
+                "just written (another setup, in Docker say), so no pairing here. If that server "
+                "is the one you use, what this run wrote is not needed: "
+                + " and ".join(shlex.quote(str(f)) for f in created) + "."
             )
         elif answers and changed:
             say(f"A server answers on 127.0.0.1:{app_port}: restart it with {env_path} "
@@ -1121,6 +1126,8 @@ def _init(args: argparse.Namespace) -> int:
         step("The phone")
         if not url_for_phone:
             say(f"Pair once the phone has an address: run kvali init again, or set [app] public_url and run {pair_cmd}")
+        elif foreign:
+            say("Pair with the server that runs, from its own setup (kvali pair there).")
         elif not running:
             say(f"Pair once the server runs: {pair_cmd}")
         elif not ask.confirm("Pair a phone now (Kvali app: scan the QR with the camera)?"):
