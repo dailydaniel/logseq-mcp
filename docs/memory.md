@@ -72,33 +72,38 @@ never fails the session (2 s timeout, nothing printed on any error). It finds th
 agent in `$LOGSEQ_AGENT`, else by the working directory in
 `~/.config/logseq-memory/agents` (`<dir> <runtime>/<name>` per line, longest
 prefix wins — environment variables do not reach every harness's hooks); the
-server URL and token come from the environment or files next to that map.
+server URL and token come from the environment or files next to that map. The
+second argument is the harness's runtime (`memory-hook start codex`): only lines
+of that runtime count, so one folder can hold a Claude Code agent and a Codex
+agent. Without it any line counts (older installs).
 
 Claude Code (`~/.claude/settings.json`; hooks run once the folder is trusted):
 
 ```json
 {"hooks": {
   "SessionStart": [
-    {"matcher": "startup|resume|clear", "hooks": [{"type": "command", "command": "~/bin/memory-hook start", "timeout": 5}]},
-    {"matcher": "compact", "hooks": [{"type": "command", "command": "~/bin/memory-hook compact", "timeout": 5}]}],
-  "PreCompact": [{"hooks": [{"type": "command", "command": "~/bin/memory-hook precompact", "timeout": 5}]}]}}
+    {"matcher": "startup|resume|clear", "hooks": [{"type": "command", "command": "~/bin/memory-hook start claude", "timeout": 5}]},
+    {"matcher": "compact", "hooks": [{"type": "command", "command": "~/bin/memory-hook compact claude", "timeout": 5}]}],
+  "PreCompact": [{"hooks": [{"type": "command", "command": "~/bin/memory-hook precompact claude", "timeout": 5}]}]}}
 ```
 
-Codex (`~/.codex/config.toml`; trust each hook once in `/hooks`):
+Codex (`~/.codex/config.toml`; trust each hook once in `/hooks`). Checked with
+Codex 0.179: hooks run in the session's folder, through a shell (`~` and `$HOME`
+expand), and `SessionStart` output reaches the model as a developer message:
 
 ```toml
 [[hooks.SessionStart]]
 matcher = "startup|resume|clear"
 [[hooks.SessionStart.hooks]]
 type = "command"
-command = "~/bin/memory-hook start"
+command = "~/bin/memory-hook start codex"
 timeout = 5
 
 [[hooks.SessionStart]]
 matcher = "^compact$"
 [[hooks.SessionStart.hooks]]
 type = "command"
-command = "~/bin/memory-hook compact"
+command = "~/bin/memory-hook compact codex"
 timeout = 5
 ```
 
