@@ -28,7 +28,8 @@ Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
     (`https://kvali.example.com` → `http://127.0.0.1:<rest-port>`). Only the
     REST port goes through it, never `/mcp` or Logseq's API. REST is then on the
     internet, guarded by its tokens: every call except `POST /app/v1/pair`
-    needs a device token (§2).
+    needs a device token (§2), and every device is an `owner` (§3). A tunnel
+    that ends TLS at its provider lets the provider see the traffic.
 
   An agent token is not valid on REST either way.
 - Backend: any Logseq HTTP API (Logseq desktop today, a headless Logseq later).
@@ -50,9 +51,11 @@ owner's own HTTPS address, or the Tailscale app on the phone).
    only the scopes it needs (`auth_keys`, `devices:core`) and may use that tag;
    its id and secret come from the environment (`KVALI_TS_CLIENT_ID`,
    `KVALI_TS_CLIENT_SECRET`), never from the repo or config. Without the client
-   (neither variable set) there is no key and the command says so on stderr;
-   `--no-key` skips the key even with the client set. Only one of the two
-   variables set is an error (exit 1, nothing stored).
+   (neither variable set) there is no key and the command says so on stderr,
+   except for a `*.ts.net` URL: that is refused (exit 1, nothing stored) as a
+   likely shell without the variables. `--no-key` skips the key in every case,
+   for a phone with the Tailscale app or an address of its own. Only one of the
+   two variables set is an error (exit 1, nothing stored).
 2. Creates a one-time pairing code: 128 random bits, valid as long as the key.
    The server stores only its SHA-256, with the device name, platform, expiry
    and, once used, the device it made.

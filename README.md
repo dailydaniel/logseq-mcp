@@ -223,8 +223,9 @@ tailscale_tag = "tag:kvali-app"                # default; used only with Tailsca
 
 #### Reaching the App API from the phone
 
-The app talks HTTPS only, with a publicly trusted certificate (iOS refuses plain
-HTTP and self-signed certificates). Two ways:
+The app talks HTTPS only, with a certificate the phone trusts: iOS refuses plain
+HTTP, and a self-signed certificate works only if you install and trust its CA
+on the phone by hand. Two ways:
 
 - **Tailscale.** `tailscale serve --bg --https=443 http://127.0.0.1:8001` on the
   server; `public_url` is its `https://<server>.<tailnet>.ts.net` name. With a
@@ -235,8 +236,10 @@ HTTP and self-signed certificates). Two ways:
   same client to remove that node (only the one with the phone's address and the
   app's tag, and not while another active device was paired from that address);
   without it, remove the node in the admin console. A phone re-pairs from the
-  same address only after its old device is revoked. Without the OAuth client the
-  link has no key and the phone needs the Tailscale app.
+  same address only after its old device is revoked. Without the OAuth client
+  `kvali pair` refuses a `*.ts.net` URL (most likely the variables are missing
+  in that shell); `--no-key` makes a link without a key, for a phone with the
+  Tailscale app.
 - **Your own HTTPS address.** A reverse proxy or tunnel with a publicly trusted
   certificate (for example Caddy with Let's Encrypt, or a Cloudflare Tunnel)
   forwarding `https://kvali.example.com` to `http://127.0.0.1:8001`; `public_url`
@@ -244,9 +247,12 @@ HTTP and self-signed certificates). Two ways:
   and says so. The App API is then reachable from the internet, guarded by its
   tokens: every call except `POST /app/v1/pair` needs a device token (256 random
   bits); a pairing code is single-use, 128 random bits and lives 10 minutes
-  (`--ttl`); a
-  revoked token stops working at once. Forward only the App API port — never the
-  MCP port (`8000`) or Logseq's own API.
+  (`--ttl`); a revoked token stops working at once. Every device token is an
+  owner token — full read and write of the graph — so revoke a lost phone at
+  once. Forward only the App API port — never the MCP port (`8000`) or Logseq's
+  own API. A tunnel that ends TLS at its provider (a Cloudflare Tunnel does)
+  lets that provider see the traffic, tokens and notes included; a reverse proxy
+  on your own machine does not.
 
 Setting only one of the two Tailscale variables is an error, so a typo can't
 quietly turn into a link without a key.

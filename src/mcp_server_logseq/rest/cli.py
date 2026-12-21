@@ -15,10 +15,10 @@ endpoint on purpose: a stolen phone must not be able to revoke the other devices
 a one-time code the app exchanges for a token (`POST /app/v1/pair`) and, when a
 Tailscale OAuth client is set (`KVALI_TS_CLIENT_ID` and
 `KVALI_TS_CLIENT_SECRET`), a one-time Tailscale auth key for the phone's node
-with the tag from `[app] tailscale_tag`. Without the client, or with
-`--no-key`, the link has no key: the phone reaches the URL by itself (an HTTPS
-address with a publicly trusted certificate, or the Tailscale app on the
-phone). The URL is `--url` or `[app] public_url` from the config
+with the tag from `[app] tailscale_tag`. Without the client the link has no
+key and the phone reaches the URL by itself (an HTTPS address with a publicly
+trusted certificate); a `*.ts.net` URL then needs `--no-key` (the Tailscale app
+on the phone), since there the missing client is more likely a mistake. The URL is `--url` or `[app] public_url` from the config
 (`LOGSEQ_MCP_CONFIG`). `revoke` also removes the phone's node when it can: an
 OAuth client is set, the phone sent its tailnet address when it paired, and no
 other active device was paired from that address.
@@ -152,19 +152,18 @@ def pair_link(url: str, code: str, key: Optional[str]) -> str:
     return link
 
 
+def _is_tailnet(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host == "ts.net" or host.endswith(".ts.net")
+
+
 def _keyless_note(url: str) -> str:
     """Why a link has no key though `--no-key` wasn't given, and what the phone needs."""
-    note = (
+    return (
         f"No Tailscale OAuth client ({tailscale.ENV_CLIENT_ID}, {tailscale.ENV_CLIENT_SECRET}): "
-        f"the link has no Tailscale key, so the phone reaches {url} by itself"
+        f"the link has no Tailscale key, so the phone reaches {url} by itself (HTTPS with a "
+        "publicly trusted certificate)."
     )
-    host = (urlsplit(url).hostname or "").lower()
-    if host == "ts.net" or host.endswith(".ts.net"):
-        return (
-            f"{note}. That is a tailnet address: the phone needs the Tailscale app, or set "
-            "both variables to put a one-time key in the link."
-        )
-    return f"{note} (HTTPS with a publicly trusted certificate)."
 
 
 def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
@@ -178,12 +177,22 @@ def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
     url = public_url(args.url if args.url is not None else app.public_url)
 
     client = None if args.no_key else tailscale.from_env()
-    if client is None and not args.no_key and tailscale.env_half_set():
-        raise Failed(
-            f"only one of {tailscale.ENV_CLIENT_ID} and {tailscale.ENV_CLIENT_SECRET} "
-            "is set: set both to put a one-time Tailscale key in the link, or neither "
-            "(the phone then reaches the server by itself)"
-        )
+    if client is None and not args.no_key:
+        if tailscale.env_half_set():
+            raise Failed(
+                f"only one of {tailscale.ENV_CLIENT_ID} and {tailscale.ENV_CLIENT_SECRET} "
+                "is set: set both to put a one-time Tailscale key in the link, or neither "
+                "(the phone then reaches the server by itself)"
+            )
+        if _is_tailnet(url):
+            # A tailnet address without the client is most likely a shell without the
+            # variables: refuse, as before, rather than hand out a link the phone can't use.
+            raise Failed(
+                f"no Tailscale OAuth client: set {tailscale.ENV_CLIENT_ID} and "
+                f"{tailscale.ENV_CLIENT_SECRET} (scope auth_keys, allowed {app.tailscale_tag}) "
+                "to put a one-time auth key in the QR, or pass --no-key if the phone "
+                "is already in your tailnet (the Tailscale app)"
+            )
     if client is None:
         pairing, code = store.add_pairing(name, platform, ttl=args.ttl)
         key = None

@@ -258,11 +258,13 @@ def test_pair_without_an_oauth_client_gives_a_keyless_link_and_says_why(capsys, 
     assert row["ts_key_id"] is None
 
 
-def test_a_keyless_tailnet_url_points_to_the_tailscale_app(capsys, state) -> None:
+def test_a_tailnet_url_without_an_oauth_client_fails_as_before(capsys, state) -> None:
+    """Most likely a shell without the variables: no link the phone can't use."""
     code, out, err = pair(capsys, state, "--url", URL)
-    assert code == 0 and "key" not in params(link_of(out))
-    assert "tailnet address" in err and "Tailscale app" in err
-    assert "publicly trusted" not in err
+    assert code == 1 and out == ""
+    assert tailscale.ENV_CLIENT_ID in err and tailscale.ENV_CLIENT_SECRET in err
+    assert "--no-key" in err
+    assert pairings(state) == []
 
 
 def test_no_key_by_choice_says_nothing_about_a_client(capsys, state) -> None:
