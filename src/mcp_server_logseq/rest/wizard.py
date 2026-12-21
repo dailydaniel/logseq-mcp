@@ -403,7 +403,8 @@ def env_text(values: dict[str, str], extra: list[str], today: str) -> str:
     lines = [
         f"# logseq-mcp settings and secrets, written by `kvali init` on {today}.",
         "# Owner-only: never commit or share this file. The server reads it",
-        "# (mcp-server-logseq --env-file <this file>); so does `kvali`, by itself.",
+        "# (mcp-server-logseq --env-file <this file>); so does `kvali`: by itself at",
+        "# ~/.config/logseq-mcp/env, elsewhere with kvali --env-file <this file>.",
     ]
     notes = {
         "LOGSEQ_API_TOKEN": "# Logseq's HTTP API token (the server → Logseq).",
@@ -436,9 +437,10 @@ def update_env(path: Path, values: dict[str, str]) -> None:
     lines = path.read_text(encoding="utf-8").splitlines()
     left = dict(values)
     for i, line in enumerate(lines):
-        name = line.split("=", 1)[0].strip()
-        if "=" in line and name in left:
-            lines[i] = f"{name}={env_value(name, left.pop(name))}"
+        name = env_key(line)
+        if name in left:
+            export = "export " if line.strip().startswith("export ") else ""
+            lines[i] = f"{export}{name}={env_value(name, left.pop(name))}"
     lines += [f"{name}={env_value(name, value)}" for name, value in left.items()]
     tmp = path.with_name(path.name + ".tmp")
     tmp.unlink(missing_ok=True)
@@ -724,7 +726,10 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     init.add_argument("--public-url", help="the server's HTTPS address for the phone (skips the Tailscale step)")
     init.add_argument("--port", type=int, help=f"MCP port on 127.0.0.1 (default {DEFAULT_PORT})")
     init.add_argument("--app-port", type=int, help=f"App API port on 127.0.0.1 (default {DEFAULT_APP_PORT})")
-    init.add_argument("--config", help=f"config file (default {default_config_path()}); the env file is next to it")
+    init.add_argument(
+        "--config",
+        help=f"config file (default: LOGSEQ_MCP_CONFIG, else {default_config_path()}); the env file is next to it",
+    )
     init.add_argument("--no-service", action="store_true", help="don't start the server at login")
     init.add_argument("--no-pair", action="store_true", help="don't pair a phone now")
     init.add_argument("-y", "--yes", action="store_true", help="yes to every question (no prompts)")
@@ -892,9 +897,13 @@ def _init(args: argparse.Namespace) -> int:
         raise SetupError("not a terminal: run it in a terminal, or pass --yes")
     ask = Asker(args.yes)
     today = datetime.date.today().isoformat()
-    config_path = Path(args.config).expanduser() if args.config else default_config_path()
+    config_path = Path(args.config or os.getenv("LOGSEQ_MCP_CONFIG") or default_config_path()).expanduser()
     env_path = config_path.with_name("env")
     env_exists = env_path.exists()
+    from .cli import default_env_file
+
+    kvali = "kvali" if env_path == default_env_file() else f"kvali --env-file {shlex.quote(str(env_path))}"
+    pair_cmd = f"{kvali} pair --name iPhone"
     existing = read_env(env_path) if env_exists else {}
     port, app_port = _ports(args, existing, env_path)
     state_dir = _state_dir(args, existing, env_path)
@@ -1056,9 +1065,16 @@ def _init(args: argparse.Namespace) -> int:
         # Pair only with the settings it already had: a server started with other ones (one in
         # Docker, say) may read another state dir, and a code written here would never work.
         running = answers and not changed
-        if answers and changed:
+        if answers and not env_exists:
+            say(
+                f"A server already answers on 127.0.0.1:{app_port}, started without these new "
+                "files (another setup, in Docker say): it does not read them. If that is the "
+                f"one you use, these files are not needed: delete {shlex.quote(str(env_path))} "
+                f"and {shlex.quote(str(config_path))}."
+            )
+        elif answers and changed:
             say(f"A server answers on 127.0.0.1:{app_port}: restart it with {env_path} "
-                "(the settings changed), then: kvali pair --name iPhone")
+                f"(the settings changed), then: {pair_cmd}")
         elif answers:
             say(f"✓ a server answers on 127.0.0.1:{app_port}")
         elif args.no_service:
@@ -1104,9 +1120,9 @@ def _init(args: argparse.Namespace) -> int:
     if not args.no_pair:
         step("The phone")
         if not url_for_phone:
-            say("Pair once the phone has an address: run kvali init again, or set [app] public_url and run kvali pair --name iPhone")
+            say(f"Pair once the phone has an address: run kvali init again, or set [app] public_url and run {pair_cmd}")
         elif not running:
-            say("Pair once the server runs: kvali pair --name iPhone")
+            say(f"Pair once the server runs: {pair_cmd}")
         elif not ask.confirm("Pair a phone now (Kvali app: scan the QR with the camera)?"):
             pair_later = True
         else:
@@ -1136,7 +1152,7 @@ def _init(args: argparse.Namespace) -> int:
     say("  (other harnesses: the same URL and bearer token, from the env file)")
     say("New agent: Kvali app → Agents → +, then paste the text it gives into the agent's session.")
     if pair_later:
-        say("A phone: kvali pair --name iPhone")
+        say(f"A phone: {pair_cmd}")
     if service:
         say(f"Restart after a config change: {restart_command()}")
         if PLATFORM.startswith("linux"):
