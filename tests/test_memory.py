@@ -362,7 +362,8 @@ def test_the_setup_topic_carries_the_memory_hook(tmp_path, monkeypatch) -> None:
     assert mem_part["hook_script"].startswith("#!/bin/sh") and "/context/$agent?event=$event" in mem_part["hook_script"]
     how = mem_part["how_to"]
     for needle in ("~/.config/logseq-memory/agents", "only after their yes", "Never print it",
-                   '"PreCompact"', "[[hooks.SessionStart]]", "Logseq memory — you are"):
+                   '"PreCompact"', "[[hooks.SessionStart]]", "Logseq memory — you are",
+                   "start codex", "compact claude", "one line per folder and runtime"):
         assert needle in how, needle
 
 
@@ -404,6 +405,39 @@ def test_the_hook_picks_the_agent_by_folder(tmp_path) -> None:
     assert hook(spaced, "compact").stdout.strip() == "http://h:8000/context/claude/spaced?event=compact"
     out = hook(tmp_path)
     assert out.stdout == "" and out.returncode == 0
+
+
+def test_the_hook_picks_the_line_of_its_runtime(tmp_path) -> None:
+    """One folder, a Claude Code agent and a Codex agent: each harness passes its runtime."""
+    import os
+    import subprocess
+
+    script = tmp_path / "memory-hook"
+    script.write_text(mem.setup()["hook_script"])
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text('#!/bin/sh\nfor a; do last="$a"; done\necho "$last"\n')
+    (bin_dir / "curl").chmod(0o755)
+    proj = tmp_path / "proj"
+    (proj / "sub").mkdir(parents=True)
+    real = os.path.realpath
+    (tmp_path / "agents").write_text(
+        f"{real(tmp_path)} codex/root\n{real(proj)} claude/models\n{real(proj)} codex/trainer\n"
+    )
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "LOGSEQ_MEMORY_URL": "http://h:8000",
+           "LOGSEQ_MCP_HTTP_TOKEN": "t", "LOGSEQ_MEMORY_MAP": str(tmp_path / "agents"), "HOME": str(tmp_path)}
+
+    def hook(cwd, *args, **extra):
+        return subprocess.run(["sh", str(script), *args], cwd=cwd, env={**env, **extra},
+                              capture_output=True, text=True).stdout.strip()
+
+    assert hook(proj / "sub", "start", "claude") == "http://h:8000/context/claude/models?event=start"
+    assert hook(proj / "sub", "start", "codex") == "http://h:8000/context/codex/trainer?event=start"
+    assert hook(proj, "compact", LOGSEQ_RUNTIME="codex") == "http://h:8000/context/codex/trainer?event=compact"
+    assert hook(tmp_path, "start", "claude") == "", "no claude line above this folder"
+    assert hook(tmp_path, "start", "codex") == "http://h:8000/context/codex/root?event=start"
+    assert hook(proj, "start", "pi") == ""
+    assert hook(proj) == "http://h:8000/context/codex/trainer?event=start", "no runtime: any line, the last of equals"
 
 
 # --- the shared page reaches every agent without a pin (0.26) ------------

@@ -1,7 +1,7 @@
 #!/bin/sh
 # memory-hook — print an agent's Logseq memory context, for a session-start hook.
 #
-#   memory-hook [start|compact|precompact]        (default: start)
+#   memory-hook [start|compact|precompact] [runtime]     (default: start)
 #
 # start       who the agent is + each pinned page's title and first block
 # compact     the same, plus "save the decisions the summary holds" — run it
@@ -11,7 +11,9 @@
 # Who:   $LOGSEQ_AGENT (<runtime>/<name>), else the longest path prefix of the
 #        working directory (as `pwd -P` prints it) in the map file
 #        ($LOGSEQ_MEMORY_MAP, default ~/.config/logseq-memory/agents), one
-#        "<dir> <runtime>/<name>" per line.
+#        "<dir> <runtime>/<name>" per line. With a runtime (claude, codex, …;
+#        or $LOGSEQ_RUNTIME) only that runtime's lines count, so one folder can
+#        hold a Claude agent and a Codex agent; without one, any line does.
 # Where: $LOGSEQ_MEMORY_URL or ~/.config/logseq-memory/url (the MCP server's
 #        base, e.g. http://100.64.0.1:8000); the bearer token from
 #        $LOGSEQ_MCP_HTTP_TOKEN or ~/.config/logseq-memory/token (chmod 600).
@@ -20,6 +22,7 @@
 # (2 s) prints nothing and exits 0.
 
 event="${1:-start}"
+runtime="${2:-$LOGSEQ_RUNTIME}"
 cfg="${XDG_CONFIG_HOME:-$HOME/.config}/logseq-memory"
 url="${LOGSEQ_MEMORY_URL:-$(cat "$cfg/url" 2>/dev/null)}"
 token="${LOGSEQ_MCP_HTTP_TOKEN:-$(cat "${LOGSEQ_MEMORY_TOKEN_FILE:-$cfg/token}" 2>/dev/null)}"
@@ -27,10 +30,11 @@ agent="$LOGSEQ_AGENT"
 if [ -z "$agent" ]; then
   dir="$(pwd -P)"
   # A line is "<folder> <runtime>/<name>": the name is the last field, the folder
-  # everything before it (spaces allowed). The longest folder wins; of equal ones,
-  # the last line.
-  agent=$(awk -v d="$dir" '
+  # everything before it (spaces allowed). Only lines of $runtime, if given. The
+  # longest folder wins; of equal ones, the last line.
+  agent=$(awk -v d="$dir" -v r="$runtime" '
     /^[ \t]*#/ || NF < 2 { next }
+    r != "" && index($NF, r "/") != 1 { next }
     { a = $NF; f = $0; sub(/[ \t]+[^ \t]+[ \t]*$/, "", f); sub(/^[ \t]+/, "", f)
       if (index(d "/", f "/") == 1 && length(f) >= best) { best = length(f); ag = a } }
     END { print ag }' "${LOGSEQ_MEMORY_MAP:-$cfg/agents}" 2>/dev/null)
