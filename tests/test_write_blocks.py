@@ -133,6 +133,39 @@ def test_a_dropped_block_is_an_error_not_a_silent_success() -> None:
         _write(client, blocks=["q1", "q2"])
 
 
+def test_an_indented_property_drawer_is_written_flush_left() -> None:
+    # Indented, Logseq drops our id:: and agent:: (seen live on 0.26): the block
+    # lands under another uuid, unsigned, and the read-back reports it missing.
+    client = FakeClient()
+    res = _write(client, blocks=[
+        {"content": "Decision\n  why:: because\n\tsrc:: x\n  not a property",
+         "children": ["Detail\n    note:: y"]},
+    ])
+    batch = [a for m, a in client.calls if m == "logseq.Editor.insertBatchBlock"][0][1]
+    assert batch == [{
+        "content": "Decision\nwhy:: because\nsrc:: x\n  not a property",
+        "properties": {"id": res["block_uuids"][0]},
+        "children": [{"content": "Detail\nnote:: y"}],
+    }]
+
+
+@pytest.mark.parametrize("content, expected", [
+    ("text\n  why:: x", "text\nwhy:: x"),
+    ("  a:: 1\n  b:: 2", "a:: 1\nb:: 2"),                  # properties-only block
+    ("text\nwhy:: x", "text\nwhy:: x"),                     # already flush
+    ("text\nplain\n  why:: x", "text\nplain\n  why:: x"),  # not a drawer: not after line 1
+    ("text\n  see https://x.org", "text\n  see https://x.org"),
+    ("```yaml\n  key:: v\n```", "```yaml\n  key:: v\n```"),  # code is left alone
+])
+def test_flush_drawer(content, expected) -> None:
+    assert writes._flush_drawer(content) == expected
+
+
+def test_the_missing_block_error_says_to_re_read_before_adding() -> None:
+    with pytest.raises(WriteError, match="re-read the page before adding anything"):
+        _write(FakeClient(drop_batch_after=0), blocks=["q1"])
+
+
 def test_no_block_uuids_key_without_blocks() -> None:
     res = _write(FakeClient(), content="note")
     assert "block_uuids" not in res
