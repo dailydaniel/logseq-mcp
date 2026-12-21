@@ -308,7 +308,9 @@ already fetches everything and filters afterwards.
 | Call | Body → response |
 | --- | --- |
 | `POST /app/v1/journal` | `{client_id, date, time, text, under?}` → 201 / 200. The app always sends date and time, so a note taken offline at 23:59 lands on its own day. The block is `HH:MM text`, as the owner writes timed notes; a text that starts with a task marker is written as is (`TODO buy milk` — Logseq reads a marker only at the very start). Missing journal page → the server creates it and checks `journal-day`. `under` must be a block in that same journal (400 if it is elsewhere); the note becomes its last child |
-| `POST /app/v1/blocks` | `{client_id, content, parent? \| page?}` → 201 / 200. Exactly one of `parent` and `page`. Appended as the last child of `parent` or at the end of `page`. The page must exist (`YYYY-MM-DD` = that day's journal); only `/journal` creates pages |
+| `POST /app/v1/blocks` | `{client_id, content, parent? \| page? \| after? \| before?, time?}` → 201 / 200. Exactly one place: the last child of `parent`, the end of `page`, or (0.30) right `after` / `before` a block, on that block's level (nothing goes before a page's properties block: 422 `unsupported`). The page must exist (`YYYY-MM-DD` = that day's journal); only `/journal` creates pages. `time` (0.30, `HH:MM`) writes the text as `/journal` does (`HH:MM text`, a task as is). A block next to another is read back on that block's level, else 502 |
+| `DELETE /app/v1/blocks/{uuid}` | (0.30) `{base, descendants, refs_ok?}` → 200 `{deleted, descendants}`. The block goes with everything nested in it. Only the block the app showed: `base` is its text and `descendants` the number of blocks nested in it, at any depth, as last read — else 409 `conflict` with `current`. Other blocks that refer to it (or to a block nested in it) by `((uuid))` → 409 `referenced` with `count`, unless `refs_ok: true`. A nested block hidden from the app → 422 `hidden_blocks` (delete it in Logseq); a page's properties block → 422 `unsupported`. A block already gone → 404: the app takes that as done |
+| `POST /app/v1/blocks/{uuid}/move` | (0.30) `{parent? \| after? \| before?}` → 200 with the block. Moves it with everything nested in it, within its page only (400 otherwise, and into itself): the last child of `parent`, or right `after` / `before` a block on that block's level. Logseq's own move: the uuids stay, so references stay intact. Already there → 200 without a write (a retry); not where asked after the move → 502 (nothing is lost; re-read the page) |
 | `PATCH /app/v1/blocks/{uuid}` | `{base, content}` → 200 or 409. The `:LOGBOOK:` drawer is Logseq's: whatever the request carries, the block keeps its current one |
 | `PATCH /app/v1/tasks/{uuid}` | `{expect_marker, marker?, priority?, scheduled?, deadline?}` → 200, 409 or 422. Only the marker is compared, not the whole content — otherwise ticking a task would often 409; `expect_marker: null` means "no marker". At least one field to change. The server rewrites the marker, `[#A]` and date lines and keeps properties, LOGBOOK and the rest; dates go under the title and its properties, where Logseq keeps them, and keep the old stamp's time of day. `null` removes a field. Repeating tasks → 422 `unsupported`, whatever the change; so is a block whose first line is not text (a page's properties block, code, a drawer) or whose date line the server cannot read |
 
@@ -329,7 +331,8 @@ alone. This is best effort: a failure is logged and the write still answers as
 written; a retry of the write tries again.
 
 Blacklist on writes: the target block, its page and every ancestor; the
-insertion point (`parent`, `under`, `page`); and the new text itself — a text
+insertion point (`parent`, `under`, `page`, `after`, `before`; for a move, the
+block and its target); and the new text itself — a text
 that would reference a hidden page (a link, a tag, a property name or value)
 would hide its own block from the app, so it is refused. The check counts
 generously (nested links, a tag without trailing punctuation, every
@@ -338,7 +341,10 @@ write nothing. If Logseq hides the block by the time it is read back (an edit
 on the desktop meanwhile), the block stays written and the answer is 404, as a
 read would be.
 
-No deletes in v1.
+Deletes and moves (0.30) are not queued by the app: it sends them online only,
+since a block may have changed meanwhile (`base`, `descendants`). New blocks
+next to another (`after`, `before`) are queued like any create: their place is
+named by a block the app knows, and their own uuid is the app's `client_id`.
 
 `config` (0.25) is what the app takes from the server's config file instead of
 its own literals, so one app fits graphs organised differently. Every value
@@ -643,7 +649,7 @@ POST /app/v1/cards/00000000-0000-4000-8000-000000000101/review
 
 ### Not in v1
 
-Deletes, push notifications (APNs), ETags and cursors, habits, chat.
+Push notifications (APNs), ETags and cursors, habits, chat. (Deletes came in 0.30: one block at a time, online, as above.)
 
 ## 7. Implementation steps
 

@@ -46,7 +46,7 @@ from ..config import AppConfig, CardsCfg, PlansCfg, WorklogCfg
 from ..normalize import MARKERS
 from .reads import BadRequest, NotFound, Reader, _parse_day
 from .tailscale import normalize_ip
-from .writes import Conflict, Unprocessable, Writer
+from .writes import Conflict, Referenced, Unprocessable, Writer
 
 API_VERSION = 1
 PREFIX = "/app/v1"
@@ -451,7 +451,7 @@ def _status_of(exc: BaseException) -> int:
     if isinstance(exc, BackendError):
         return exc.status
     for kind, status in ((NotFound, 404), (BadRequest, 400), (Conflict, 409), (AgentExists, 409),
-                         (Unprocessable, 422)):
+                         (Referenced, 409), (Unprocessable, 422)):
         if isinstance(exc, kind):
             return status
     return 500
@@ -504,17 +504,24 @@ async def post_block(request: Request) -> JSONResponse:
 
     async def run():
         data.update(await _body(request))
-        _fields(data, ("client_id", "content"), ("parent", "page"))
+        _fields(data, ("client_id", "content"), ("parent", "page", "after", "before", "time"))
         client_id = _uuid(data["client_id"], "client_id")
         content = _text(data["content"], "content", client_id)
-        parent, page = data.get("parent"), data.get("page")
-        if (parent is None) == (page is None):
-            raise BadRequest("give exactly one of parent or page")
-        if parent is not None:
-            parent = _uuid(parent, "parent")
-        elif not isinstance(page, str) or not page.strip():
+        where = {k: data.get(k) for k in ("parent", "page", "after", "before") if data.get(k) is not None}
+        if len(where) != 1:
+            raise BadRequest("give exactly one of parent, page, after or before")
+        for key in ("parent", "after", "before"):
+            if key in where:
+                where[key] = _uuid(where[key], key)
+        if "page" in where and (not isinstance(where["page"], str) or not where["page"].strip()):
             raise BadRequest("page must be a page name")
-        return await _writer(request).create(client_id, content, parent, page)
+        time = data.get("time")
+        if time is not None and (not isinstance(time, str) or not _TIME_RE.fullmatch(time)):
+            raise BadRequest("time must be HH:MM")
+        return await _writer(request).create(
+            client_id, content, where.get("parent"), where.get("page"),
+            after=where.get("after"), before=where.get("before"), time=time,
+        )
 
     return await _audited(request, "POST /blocks", lambda: data.get("client_id"), run)
 
@@ -532,6 +539,43 @@ async def patch_block(request: Request) -> JSONResponse:
         return await _writer(request).edit(uuid, data["base"], content)
 
     return await _audited(request, "PATCH /blocks", lambda: path_uuid, run)
+
+
+async def delete_block(request: Request) -> JSONResponse:
+    path_uuid = request.path_params["uuid"]
+
+    async def run():
+        uuid = _uuid(path_uuid, "the block uuid")
+        data = await _body(request)
+        _fields(data, ("base", "descendants"), ("refs_ok",))
+        if not isinstance(data["base"], str):
+            raise BadRequest("base must be the block's content as last read")
+        count = data["descendants"]
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise BadRequest("descendants must be the number of blocks nested in it, as shown")
+        refs_ok = data.get("refs_ok", False)
+        if not isinstance(refs_ok, bool):
+            raise BadRequest("refs_ok must be true or false")
+        return await _writer(request).delete(uuid, data["base"], count, refs_ok)
+
+    return await _audited(request, "DELETE /blocks", lambda: path_uuid, run)
+
+
+async def move_block(request: Request) -> JSONResponse:
+    path_uuid = request.path_params["uuid"]
+
+    async def run():
+        uuid = _uuid(path_uuid, "the block uuid")
+        data = await _body(request)
+        _fields(data, (), ("parent", "after", "before"))
+        where = {k: _uuid(v, k) for k, v in data.items() if v is not None}
+        if len(where) != 1:
+            raise BadRequest("give exactly one of parent, after or before")
+        return await _writer(request).move(
+            uuid, where.get("parent"), where.get("after"), where.get("before")
+        )
+
+    return await _audited(request, "POST /blocks/move", lambda: path_uuid, run)
 
 
 async def post_plan(request: Request) -> JSONResponse:
@@ -667,6 +711,13 @@ async def _agent_exists(request: Request, exc: AgentExists) -> JSONResponse:
     )
 
 
+async def _referenced(request: Request, exc: Referenced) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"code": "referenced", "message": exc.message, "count": exc.count}},
+        status_code=409,
+    )
+
+
 async def _unprocessable(request: Request, exc: Unprocessable) -> JSONResponse:
     return error(422, exc.code, exc.message)
 
@@ -712,6 +763,8 @@ def build_app(
             Route(f"{PREFIX}/pages/{{name:path}}", page, methods=["GET"]),
             Route(f"{PREFIX}/blocks/{{uuid}}", block, methods=["GET"]),
             Route(f"{PREFIX}/blocks/{{uuid}}", patch_block, methods=["PATCH"]),
+            Route(f"{PREFIX}/blocks/{{uuid}}", delete_block, methods=["DELETE"]),
+            Route(f"{PREFIX}/blocks/{{uuid}}/move", move_block, methods=["POST"]),
             Route(f"{PREFIX}/blocks", post_block, methods=["POST"]),
             Route(f"{PREFIX}/journal", post_journal, methods=["POST"]),
             Route(f"{PREFIX}/search", search, methods=["GET"]),
@@ -732,6 +785,7 @@ def build_app(
             Conflict: _conflict,
             AgentExists: _agent_exists,
             Unprocessable: _unprocessable,
+            Referenced: _referenced,
             NotFound: _not_found,
             BadRequest: _bad_request,
             BackendError: _backend_error,

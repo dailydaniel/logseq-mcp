@@ -241,7 +241,9 @@ So far: the listener, device tokens, pairing (`kvali pair`, `POST /app/v1/pair`)
 `GET /app/v1/meta`, the read endpoints
 (`today` with the week plan in its groups, `pages?q=` for page names, `pages/{name}`, `blocks/{uuid}`,
 `search`, `tasks` with their project or category) and the owner's
-writes (`POST journal`, `POST blocks`, `PATCH blocks/{uuid}`, `PATCH tasks/{uuid}`),
+writes (`POST journal`, `POST blocks` — at the end, as a child or next to a block —,
+`PATCH blocks/{uuid}`, `DELETE blocks/{uuid}`, `POST blocks/{uuid}/move`,
+`PATCH tasks/{uuid}`),
 week plans (`plans/sections`, `POST plans`, `POST plans/{uuid}/groups`),
 the agents overview (`agents`, `agents/{runtime}/{name}`: each agent's last
 worklog line, rhythm and recent lines) and new agents (`POST agents`: the

@@ -28,10 +28,11 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import re
 from typing import Any, Optional
 
 from ..blacklist import canon_page_name
-from ..config import AppConfig
+from ..config import AppConfig, _edn_dumps
 from ..journal import default_journal_title
 from ..normalize import parse_marker
 from ..refs import block_ref_uuids, ensure_id
@@ -55,6 +56,16 @@ class Conflict(Exception):
         self.message = message
 
 
+class Referenced(Exception):
+    """409 `referenced`: other blocks refer to the block (or to one nested in it) by
+    `((uuid))`; deleting it would break them. The app asks and resends with refs_ok."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__(f"{count} other block(s) refer to this block or to one inside it")
+        self.count = count
+        self.message = str(self)
+
+
 class Unprocessable(Exception):
     """422 with a specific code (`client_id_reused`, `unsupported`)."""
 
@@ -70,6 +81,39 @@ log = logging.getLogger(__name__)
 
 def _not_persisted() -> BackendError:
     return BackendError(502, "backend_error", "Logseq did not keep the write; retry it")
+
+
+def _placed_otherwise() -> BackendError:
+    # Written or moved, but not where it was asked to go: nothing is lost, the app re-reads.
+    return BackendError(502, "backend_error", "Logseq put the block elsewhere; re-read the page")
+
+
+def _id(raw: Any, key: str) -> Optional[int]:
+    """The entity id of a block's `parent` / `page` / `left` as Logseq sends them."""
+    ref = raw.get(key) if isinstance(raw, dict) else None
+    return ref.get("id") if isinstance(ref, dict) else ref if isinstance(ref, int) else None
+
+
+def _is_pre_block(raw: dict) -> bool:
+    return bool(raw.get("preBlock?") or raw.get("pre-block?"))
+
+
+def _subtree(raw: dict) -> list[dict]:
+    """The block and every block nested in it, as Logseq returned them."""
+    out = [raw]
+    for child in raw.get("children") or []:
+        if isinstance(child, dict):
+            out.extend(_subtree(child))
+    return out
+
+
+def _count_nested(block: dict) -> int:
+    """The blocks nested in an app `Block`, at any depth (hidden ones shown redacted included)."""
+    return sum(1 + _count_nested(c) for c in block.get("children") or [])
+
+
+def _has_redacted(block: dict) -> bool:
+    return any(c.get("redacted") or _has_redacted(c) for c in block.get("children") or [])
 
 
 def _saved_otherwise() -> BackendError:
@@ -191,8 +235,14 @@ class Writer:
     # -- POST /blocks -------------------------------------------------------
 
     async def create(
-        self, client_id: str, content: str, parent: Optional[str], page: Optional[str]
+        self, client_id: str, content: str, parent: Optional[str], page: Optional[str],
+        after: Optional[str] = None, before: Optional[str] = None, time: Optional[str] = None,
     ) -> tuple[int, dict]:
+        """A new block: the last child of `parent`, at the end of `page`, or right
+        `after` / `before` a block, on its level (0.30). With `time` the text is
+        written as a journal note is (`HH:MM text`)."""
+        if time is not None:
+            content = journal_content(time, content)
         async with write_lock():
             reader = self._reader()
             await self._refuse_hidden_refs(reader, content)
@@ -200,16 +250,155 @@ class Writer:
             if replay is not None:
                 await self._persist_ref_ids(content, client_id)
                 return 200, replay
-            if parent is not None:
-                await reader.writable_block(parent)
-                target = parent
+            anchor = after or before
+            if anchor is not None:
+                raw, _ = await reader.writable_block(anchor)
+                if before is not None and _is_pre_block(raw):
+                    raise Unprocessable("unsupported", "nothing goes before a page's properties block")
+                await self.backend.call(
+                    "logseq.Editor.insertBlock",
+                    [anchor, content, {"sibling": True, "before": before is not None,
+                                       "customUUID": client_id, "focus": False}],
+                )
+                out = await self._read_back(client_id, content)
+                new = await self.backend.call("logseq.Editor.getBlock", [client_id, {"includeChildren": False}])
+                if _id(new, "parent") != _id(raw, "parent"):
+                    raise _placed_otherwise()
             else:
-                entity = await reader.page_entity(page or "")
-                target = _page_entity_name(entity) or (page or "").strip()
-            await self._append(target, content, client_id)
-            out = await self._read_back(client_id, content)
+                if parent is not None:
+                    await reader.writable_block(parent)
+                    target = parent
+                else:
+                    entity = await reader.page_entity(page or "")
+                    target = _page_entity_name(entity) or (page or "").strip()
+                await self._append(target, content, client_id)
+                out = await self._read_back(client_id, content)
             await self._persist_ref_ids(content, client_id)
             return 201, out
+
+    # -- DELETE /blocks/{uuid} ----------------------------------------------
+
+    async def _references(self, uuids: list[str]) -> int:
+        """Blocks outside `uuids` whose text refers to one of them as `((uuid))`."""
+        if not uuids:
+            return 0
+        pattern = _edn_dumps("(?i)\\(\\((?:" + "|".join(re.escape(u) for u in uuids) + ")\\)\\)")
+        dq = (
+            "[:find (pull ?b [:block/uuid]) :where [?b :block/content ?c] "
+            f"[(re-pattern {pattern}) ?re] [(re-find ?re ?c)]]"
+        )
+        rows = await self.backend.call("logseq.DB.datascriptQuery", [dq])
+        inside = {u.lower() for u in uuids}
+        found = set()
+        for row in rows if isinstance(rows, list) else []:
+            item = row[0] if isinstance(row, list) and row else row
+            u = item.get("uuid") if isinstance(item, dict) else None
+            if isinstance(u, str) and u.lower() not in inside:
+                found.add(u.lower())
+        return len(found)
+
+    async def delete(self, uuid: str, base: str, descendants: int, refs_ok: bool) -> tuple[int, dict]:
+        """Remove a block with everything nested in it (0.30). Only the block the app
+        showed: `base` is its text and `descendants` the number of blocks nested in it,
+        as last read (else 409 conflict). Refused when a nested block is hidden from the
+        app (422), and — unless `refs_ok` — when other blocks refer to it (409 referenced).
+        A block that is already gone answers 404: the app takes that as done."""
+        async with write_lock():
+            reader = self._reader()
+            raw, _ = await reader.writable_block(uuid)
+            if _is_pre_block(raw):
+                raise Unprocessable("unsupported", "a page's properties block is not deleted from the app")
+            tree = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": True}])
+            if not isinstance(tree, dict) or not tree.get("uuid"):
+                raise NotFound()
+            everything = [b["uuid"] for b in _subtree(tree) if isinstance(b.get("uuid"), str)]
+            shown = await reader.block(uuid)
+            nested = _count_nested(shown["block"])
+            if _has_redacted(shown["block"]) or nested != len(everything) - 1:
+                raise Unprocessable(
+                    "hidden_blocks", "blocks nested in it are hidden from the app; delete it in Logseq"
+                )
+            if comparable(raw.get("content") or "") != comparable(base) or nested != descendants:
+                raise Conflict(shown["block"], "the block changed since the app read it")
+            if not refs_ok:
+                count = await self._references(everything)
+                if count:
+                    raise Referenced(count)
+            await self.backend.call("logseq.Editor.removeBlock", [uuid])
+            if self.settle:
+                await asyncio.sleep(self.settle)
+            left = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": False}])
+            if isinstance(left, dict) and left.get("uuid"):
+                raise _not_persisted()
+            return 200, {"deleted": uuid, "descendants": nested}
+
+    # -- POST /blocks/{uuid}/move -------------------------------------------
+
+    async def _children(self, parent_uuid: str) -> list[dict]:
+        raw = await self.backend.call("logseq.Editor.getBlock", [parent_uuid, {"includeChildren": True}])
+        return [c for c in (raw or {}).get("children") or [] if isinstance(c, dict)]
+
+    async def _siblings(self, raw: dict, page: str) -> list[dict]:
+        """The blocks on `raw`'s level, in order (its parent's children, or the page's top)."""
+        if _id(raw, "parent") == _id(raw, "page"):
+            tree = await self.backend.call("logseq.Editor.getPageBlocksTree", [page])
+            return [b for b in tree or [] if isinstance(b, dict)]
+        up = await self.backend.call("logseq.Editor.getBlock", [_id(raw, "parent"), {"includeChildren": True}])
+        return [c for c in (up or {}).get("children") or [] if isinstance(c, dict)]
+
+    async def _placed(self, uuid: str, page: str, parent: Optional[str], after: Optional[str],
+                      before: Optional[str]) -> bool:
+        """Is the block where the move asks for?"""
+        raw = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": False}])
+        if not isinstance(raw, dict):
+            return False
+        if parent is not None:
+            kids = await self._children(parent)
+            return bool(kids) and kids[-1].get("uuid") == uuid
+        anchor = after or before
+        order = [b.get("uuid") for b in await self._siblings(raw, page)]
+        if uuid not in order or anchor not in order:
+            return False
+        return order.index(uuid) == order.index(anchor) + (1 if after else -1)
+
+    async def move(self, uuid: str, parent: Optional[str], after: Optional[str],
+                   before: Optional[str]) -> tuple[int, dict]:
+        """Move a block, with everything nested in it, within its page (0.30): to be the
+        last child of `parent`, or right `after` / `before` a block on that block's
+        level. Already there: 200 without a write (a retry). Logseq's own move keeps
+        the uuids, so references stay intact; where it put the block is read back."""
+        target = parent or after or before
+        async with write_lock():
+            reader = self._reader()
+            raw, page = await reader.writable_block(uuid)
+            traw, tpage = await reader.writable_block(target)
+            if _is_pre_block(raw):
+                raise Unprocessable("unsupported", "a page's properties block does not move")
+            if before is not None and _is_pre_block(traw):
+                raise Unprocessable("unsupported", "nothing goes before a page's properties block")
+            if canon_page_name(page) != canon_page_name(tpage):
+                raise BadRequest("a block moves within its page only")
+            tree = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": True}])
+            inside = {b.get("uuid") for b in _subtree(tree or {})}
+            if target in inside:
+                raise BadRequest("a block cannot move into itself")
+            if await self._placed(uuid, page, parent, after, before):
+                return 200, await reader.block(uuid)
+            if parent is not None:
+                kids = await self._children(parent)
+                if kids:
+                    await self.backend.call("logseq.Editor.moveBlock", [uuid, kids[-1]["uuid"], {}])
+                else:
+                    await self.backend.call("logseq.Editor.moveBlock", [uuid, parent, {"children": True}])
+            elif after is not None:
+                await self.backend.call("logseq.Editor.moveBlock", [uuid, after, {}])
+            else:
+                await self.backend.call("logseq.Editor.moveBlock", [uuid, before, {"before": True}])
+            if self.settle:
+                await asyncio.sleep(self.settle)
+            if not await self._placed(uuid, page, parent, after, before):
+                raise _placed_otherwise()
+            return 200, await self._reader().block(uuid)
 
     # -- PATCH /blocks/{uuid} -----------------------------------------------
 
