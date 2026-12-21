@@ -93,3 +93,22 @@ def test_audit_lists_the_latest_writes(tmp_path, capsys) -> None:
     lines = out.splitlines()
     assert lines[0].split() == ["TIME", "DEVICE", "CALL", "BLOCK", "STATUS"]
     assert len(lines) == 2 and "PATCH /tasks" in lines[1] and lines[1].rstrip().endswith("409")
+
+
+def test_trash_lists_and_prints_a_deleted_block_back_as_logseq_text(tmp_path, capsys) -> None:
+    store = DeviceStore(tmp_path)
+    assert run(capsys, "--state-dir", str(tmp_path), "trash")[1] == "no deleted blocks\n"
+    store.keep_deleted("dev1", {
+        "uuid": "u-1", "page": "Jan 2nd, 2026", "parent": None,
+        "tree": {"uuid": "u-1", "content": "09:30 a note\nsecond line",
+                 "children": [{"uuid": "u-2", "content": "TODO child\nid:: u-2", "children": []}]},
+    })
+    code, out, _ = run(capsys, "--state-dir", str(tmp_path), "trash")
+    assert code == 0 and "Jan 2nd, 2026" in out and "09:30 a note" in out and "second line" not in out
+    code, out, err = run(capsys, "--state-dir", str(tmp_path), "trash", "show", "1")
+    assert code == 0 and "Paste" in err
+    assert out.splitlines() == [
+        "- 09:30 a note", "  second line", "  id:: u-1",
+        "\t- TODO child", "\t  id:: u-2",
+    ]
+    assert run(capsys, "--state-dir", str(tmp_path), "trash", "show", "9")[0] == 1

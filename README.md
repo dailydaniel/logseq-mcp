@@ -265,6 +265,7 @@ kvali devices                 # list
 kvali devices revoke <id>     # the token stops working at once; the phone's tailnet node, if any, is removed
 kvali devices add "iPhone"    # by hand, for development: prints a device token once
 kvali audit                   # the latest writes from the app: device, call, block, status
+kvali trash                   # blocks deleted from the app; `kvali trash show ID` prints one back
 ```
 
 `kvali pair` prints `kvali://pair?v=1&url=…&code=…&key=…` and its QR. The code

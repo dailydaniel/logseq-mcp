@@ -65,6 +65,7 @@ BODY_MAX = 256 * 1024
 PAIR_BODY_MAX = 1024
 CONTENT_MAX = 64 * 1024
 _TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+_DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
 _ORG_ID_RE = re.compile(r"^\s*:id:\s*(\S*)\s*$", re.IGNORECASE)
 
 log = logging.getLogger(__name__)
@@ -508,8 +509,9 @@ async def post_block(request: Request) -> JSONResponse:
         client_id = _uuid(data["client_id"], "client_id")
         content = _text(data["content"], "content", client_id)
         where = {k: data.get(k) for k in ("parent", "page", "after", "before") if data.get(k) is not None}
-        if len(where) != 1:
-            raise BadRequest("give exactly one of parent, page, after or before")
+        anchors = [k for k in where if k != "page"]
+        if len(anchors) > 1 or not where:
+            raise BadRequest("give one of parent, after or before, and/or page")
         for key in ("parent", "after", "before"):
             if key in where:
                 where[key] = _uuid(where[key], key)
@@ -547,16 +549,24 @@ async def delete_block(request: Request) -> JSONResponse:
     async def run():
         uuid = _uuid(path_uuid, "the block uuid")
         data = await _body(request)
-        _fields(data, ("base", "descendants"), ("refs_ok",))
+        _fields(data, ("base", "descendants", "digest"), ("refs_ok",))
         if not isinstance(data["base"], str):
             raise BadRequest("base must be the block's content as last read")
         count = data["descendants"]
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise BadRequest("descendants must be the number of blocks nested in it, as shown")
+        digest = data["digest"]
+        if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+            raise BadRequest("digest must be the subtree's SHA-256, 64 hex digits")
         refs_ok = data.get("refs_ok", False)
         if not isinstance(refs_ok, bool):
             raise BadRequest("refs_ok must be true or false")
-        return await _writer(request).delete(uuid, data["base"], count, refs_ok)
+        device = current_device(request)
+
+        async def keep(snapshot: dict) -> None:
+            await run_in_threadpool(request.app.state.store.keep_deleted, device.id, snapshot)
+
+        return await _writer(request).delete(uuid, data["base"], count, digest.lower(), refs_ok, keep)
 
     return await _audited(request, "DELETE /blocks", lambda: path_uuid, run)
 

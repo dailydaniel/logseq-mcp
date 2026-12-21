@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import logging
 import re
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from ..blacklist import canon_page_name
 from ..config import AppConfig, _edn_dumps
@@ -95,7 +96,7 @@ def _id(raw: Any, key: str) -> Optional[int]:
 
 
 def _is_pre_block(raw: dict) -> bool:
-    return bool(raw.get("preBlock?") or raw.get("pre-block?"))
+    return Reader._is_pre_block(raw)  # the flag, else content that is properties only
 
 
 def _subtree(raw: dict) -> list[dict]:
@@ -110,6 +111,33 @@ def _subtree(raw: dict) -> list[dict]:
 def _count_nested(block: dict) -> int:
     """The blocks nested in an app `Block`, at any depth (hidden ones shown redacted included)."""
     return sum(1 + _count_nested(c) for c in block.get("children") or [])
+
+
+def subtree_digest(block: dict) -> str:
+    """SHA-256 (hex) of a block and everything nested in it, as the App API shows them:
+    for each, in reading order, `depth:uuid:<UTF-8 length of content>:content` and a newline.
+    The app computes the same over what it showed, so a delete removes only that."""
+    out = hashlib.sha256()
+
+    def walk(b: dict, depth: int) -> None:
+        content = b.get("content") or ""
+        out.update(f"{depth}:{b.get('uuid') or ''}:{len(content.encode())}:".encode())
+        out.update(content.encode())
+        out.update(b"\n")
+        for c in b.get("children") or []:
+            walk(c, depth + 1)
+
+    walk(block, 0)
+    return out.hexdigest()
+
+
+def _snapshot(block: dict) -> dict:
+    """What a deleted block held: uuid, content and the same for everything nested in it."""
+    return {
+        "uuid": block.get("uuid"),
+        "content": block.get("content") or "",
+        "children": [_snapshot(c) for c in block.get("children") or []],
+    }
 
 
 def _has_redacted(block: dict) -> bool:
@@ -240,7 +268,9 @@ class Writer:
     ) -> tuple[int, dict]:
         """A new block: the last child of `parent`, at the end of `page`, or right
         `after` / `before` a block, on its level (0.30). With `time` the text is
-        written as a journal note is (`HH:MM text`)."""
+        written as a journal note is (`HH:MM text`). `page` with one of the others
+        (0.30) is where it goes when that block is gone or hidden by now: a note
+        queued offline next to a block deleted meanwhile still lands."""
         if time is not None:
             content = journal_content(time, content)
         async with write_lock():
@@ -250,9 +280,14 @@ class Writer:
             if replay is not None:
                 await self._persist_ref_ids(content, client_id)
                 return 200, replay
-            anchor = after or before
-            if anchor is not None:
-                raw, _ = await reader.writable_block(anchor)
+            anchor = parent or after or before
+            if anchor is not None and page is not None:
+                try:
+                    await reader.writable_block(anchor)
+                except NotFound:
+                    parent = after = before = anchor = None  # gone or hidden: the page's end
+            if anchor is not None and parent is None:
+                raw, at_page = await reader.writable_block(anchor)
                 if before is not None and _is_pre_block(raw):
                     raise Unprocessable("unsupported", "nothing goes before a page's properties block")
                 await self.backend.call(
@@ -261,12 +296,13 @@ class Writer:
                                        "customUUID": client_id, "focus": False}],
                 )
                 out = await self._read_back(client_id, content)
-                new = await self.backend.call("logseq.Editor.getBlock", [client_id, {"includeChildren": False}])
-                if _id(new, "parent") != _id(raw, "parent"):
+                if not await self._placed(client_id, at_page, None, after, before):
                     raise _placed_otherwise()
             else:
                 if parent is not None:
-                    await reader.writable_block(parent)
+                    raw, _ = await reader.writable_block(parent)
+                    if _is_pre_block(raw):
+                        raise Unprocessable("unsupported", "a page's properties block has no children")
                     target = parent
                 else:
                     entity = await reader.page_entity(page or "")
@@ -297,15 +333,20 @@ class Writer:
                 found.add(u.lower())
         return len(found)
 
-    async def delete(self, uuid: str, base: str, descendants: int, refs_ok: bool) -> tuple[int, dict]:
-        """Remove a block with everything nested in it (0.30). Only the block the app
-        showed: `base` is its text and `descendants` the number of blocks nested in it,
-        as last read (else 409 conflict). Refused when a nested block is hidden from the
-        app (422), and — unless `refs_ok` — when other blocks refer to it (409 referenced).
-        A block that is already gone answers 404: the app takes that as done."""
+    async def delete(
+        self, uuid: str, base: str, descendants: int, digest: str, refs_ok: bool,
+        keep: Optional[Callable[[dict], Awaitable[None]]] = None,
+    ) -> tuple[int, dict]:
+        """Remove a block with everything nested in it (0.30). Only what the app showed:
+        `base` is its text, `descendants` the number of blocks nested in it and `digest`
+        `subtree_digest` of it all, as last read (else 409 conflict). Refused when a
+        nested block is hidden from the app (422), and — unless `refs_ok` — when other
+        blocks refer to it (409 referenced). `keep` gets what is about to go (the
+        server's trash) and must succeed first. A block already gone answers 404: the
+        app takes that as done."""
         async with write_lock():
             reader = self._reader()
-            raw, _ = await reader.writable_block(uuid)
+            raw, page = await reader.writable_block(uuid)
             if _is_pre_block(raw):
                 raise Unprocessable("unsupported", "a page's properties block is not deleted from the app")
             tree = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": True}])
@@ -318,12 +359,19 @@ class Writer:
                 raise Unprocessable(
                     "hidden_blocks", "blocks nested in it are hidden from the app; delete it in Logseq"
                 )
-            if comparable(raw.get("content") or "") != comparable(base) or nested != descendants:
+            if (comparable(tree.get("content") or "") != comparable(base) or nested != descendants
+                    or subtree_digest(shown["block"]) != digest):
                 raise Conflict(shown["block"], "the block changed since the app read it")
             if not refs_ok:
                 count = await self._references(everything)
                 if count:
                     raise Referenced(count)
+            if keep is not None:
+                await keep({
+                    "uuid": uuid, "page": page,
+                    "parent": shown["path"][-1]["uuid"] if shown["path"] else None,
+                    "tree": _snapshot(shown["block"]),
+                })
             await self.backend.call("logseq.Editor.removeBlock", [uuid])
             if self.settle:
                 await asyncio.sleep(self.settle)
@@ -376,6 +424,8 @@ class Writer:
                 raise Unprocessable("unsupported", "a page's properties block does not move")
             if before is not None and _is_pre_block(traw):
                 raise Unprocessable("unsupported", "nothing goes before a page's properties block")
+            if parent is not None and _is_pre_block(traw):
+                raise Unprocessable("unsupported", "a page's properties block has no children")
             if canon_page_name(page) != canon_page_name(tpage):
                 raise BadRequest("a block moves within its page only")
             tree = await self.backend.call("logseq.Editor.getBlock", [uuid, {"includeChildren": True}])

@@ -18,6 +18,7 @@ import contextlib
 import datetime
 import functools
 import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -93,6 +94,19 @@ _ADDITIVE: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS pairings_device ON pairings (device_id)",
+    # Blocks deleted from the app (0.30), with everything that was nested in them, so a
+    # wrong tap can be undone by hand: `kvali trash` lists them and prints one back as
+    # Logseq text. The owner's own content, like the graph itself: the state file is 0600.
+    """
+    CREATE TABLE IF NOT EXISTS deleted (
+        id         INTEGER PRIMARY KEY,
+        at         TEXT NOT NULL,
+        device_id  TEXT NOT NULL,
+        block_uuid TEXT NOT NULL,
+        page       TEXT NOT NULL,
+        snapshot   TEXT NOT NULL
+    )
+    """,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -104,6 +118,16 @@ class WriteRecord:
     endpoint: str
     block_uuid: Optional[str]
     status: int
+
+
+@dataclass(frozen=True)
+class DeletedRecord:
+    id: int
+    at: str
+    device_id: str
+    block_uuid: str
+    page: str
+    snapshot: dict  # {uuid, page, parent, tree: {uuid, content, children: [...]}}
 
 
 @dataclass(frozen=True)
@@ -510,6 +534,33 @@ class DeviceStore:
                 " VALUES (?, ?, ?, ?, ?)",
                 (_stamp(self._clock()), device_id, endpoint, block_uuid, status),
             )
+
+    @_state_errors
+    def keep_deleted(self, device_id: str, snapshot: dict) -> None:
+        """Keep what a delete is about to remove (`Writer.delete`'s `keep`)."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO deleted (at, device_id, block_uuid, page, snapshot) VALUES (?, ?, ?, ?, ?)",
+                (_stamp(self._clock()), device_id, snapshot["uuid"], snapshot["page"],
+                 json.dumps(snapshot, ensure_ascii=False)),
+            )
+
+    @_state_errors
+    def deleted(self, limit: int = 20, record_id: Optional[int] = None) -> list[DeletedRecord]:
+        """Deleted blocks, newest first; or the one with `record_id`."""
+        with self._connect() as conn:
+            if record_id is not None:
+                rows = conn.execute(
+                    "SELECT id, at, device_id, block_uuid, page, snapshot FROM deleted WHERE id = ?",
+                    (record_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, at, device_id, block_uuid, page, snapshot FROM deleted"
+                    " ORDER BY id DESC LIMIT ?",
+                    (max(1, limit),),
+                ).fetchall()
+        return [DeletedRecord(r[0], r[1], r[2], r[3], r[4], json.loads(r[5])) for r in rows]
 
     @_state_errors
     def recent_writes(self, limit: int = 50) -> list[WriteRecord]:

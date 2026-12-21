@@ -11,7 +11,7 @@ from mcp_server_logseq.config import load_config
 from mcp_server_logseq.rest import DeviceStore, build_app
 from mcp_server_logseq.rest.backend import Backend
 from mcp_server_logseq.rest.reads import Reader
-from mcp_server_logseq.rest.writes import Writer
+from mcp_server_logseq.rest.writes import Writer, subtree_digest
 
 from rest_fake import FakeLogseq
 
@@ -129,6 +129,36 @@ def test_nothing_goes_before_a_properties_block(api, g):
     assert post(api, after=g.P.uuid).status_code == 201
 
 
+def test_a_gone_anchor_falls_back_to_the_page(api, g):
+    gone = "22222222-2222-4222-8222-222222222222"
+    r = post(api, after=gone, page="Notes", content="late note")
+    assert r.status_code == 201, r.text
+    assert g.top()[-1] == "late note"
+    assert post(api, client_id="33333333-3333-4333-8333-333333333333", after=gone).status_code == 404  # no page: nowhere
+
+
+def test_a_retry_after_the_anchor_is_gone_still_answers(api, g):
+    assert post(api, after=g.C.uuid).status_code == 201
+    g.fake._removeBlock(g.C.uuid)
+    assert post(api, after=g.C.uuid).status_code == 200  # found by its client_id
+
+
+def test_time_and_after_together(api, g):
+    r = post(api, after=g.A.uuid, time="07:05", content="early")
+    assert r.status_code == 201 and g.top()[1] == "07:05 early"
+
+
+def test_no_children_under_a_properties_block(api, g):
+    assert err(post(api, parent=g.P.uuid)) == "unsupported"
+
+
+def test_a_block_logseq_puts_on_the_wrong_side_is_502(api, g, monkeypatch):
+    real = g.fake._insertBlock
+    monkeypatch.setattr(g.fake, "_insertBlock",
+                        lambda target, content, opts=None: real(target, content, {**(opts or {}), "before": True}))
+    assert post(api, after=g.A.uuid).status_code == 502
+
+
 def test_a_block_logseq_puts_elsewhere_is_502(api, g, monkeypatch):
     real = g.fake._insertBlock
     monkeypatch.setattr(g.fake, "_insertBlock",
@@ -139,9 +169,16 @@ def test_a_block_logseq_puts_elsewhere_is_502(api, g, monkeypatch):
 # -- DELETE /blocks/{uuid} ------------------------------------------------------------------
 
 
-def delete(api, block, base, descendants, **extra):
+def shown(api, block) -> dict:
+    return api.get(f"/app/v1/blocks/{block.uuid}").json()["block"]
+
+
+def delete(api, block, base, descendants, digest=None, **extra):
+    if digest is None:
+        r = api.get(f"/app/v1/blocks/{block.uuid}")
+        digest = subtree_digest(r.json()["block"]) if r.status_code == 200 else "0" * 64
     return api.request("DELETE", f"/app/v1/blocks/{block.uuid}",
-                       json={"base": base, "descendants": descendants, **extra})
+                       json={"base": base, "descendants": descendants, "digest": digest, **extra})
 
 
 def test_delete_a_leaf(api, g):
@@ -188,8 +225,60 @@ def test_properties_block_and_hidden_blocks_are_not_deleted(api, g):
     assert delete(api, g.D1, "[[secret]] x", 0).status_code == 404
 
 
+def test_a_changed_nested_block_with_the_same_count_is_a_conflict(api, g):
+    digest = subtree_digest(shown(api, g.A))
+    g.fake.block_by_uuid(g.A2.uuid).content = "A2 rewritten on the desktop"
+    r = delete(api, g.A, "A", 2, digest=digest, refs_ok=True)
+    assert r.status_code == 409 and err(r) == "conflict"
+    assert g.kids(g.A) == ["A1", "A2 rewritten on the desktop"]
+
+
+def test_a_hidden_block_deeper_down_stops_a_delete(api, g):
+    g.fake.block(g.A.page, "[[secret]] deep", parent=g.A1.id)
+    r = delete(api, g.A, "A", 3, refs_ok=True)
+    assert r.status_code == 422 and err(r) == "hidden_blocks"
+
+
+def test_a_failing_reference_check_deletes_nothing(api, g, monkeypatch):
+    async def broken(self, uuids):
+        from mcp_server_logseq.rest.backend import BackendError
+        raise BackendError(503, "backend_down", "Logseq does not answer")
+
+    monkeypatch.setattr(Writer, "_references", broken)
+    assert delete(api, g.C, "C", 0).status_code == 503
+    assert "C" in g.top()
+
+
+@pytest.mark.parametrize("ref", ["see (({u}))", "{{{{embed (({u}))}}}}", "UP (({U}))"])
+def test_references_in_any_form_count(api, g, ref):
+    g.fake.block(g.O.page, ref.format(u=g.C.uuid, U=g.C.uuid.upper()))
+    r = delete(api, g.C, "C", 0)
+    assert r.status_code == 409 and err(r) == "referenced"
+
+
+def test_a_deleted_subtree_goes_to_the_trash(api, g):
+    assert delete(api, g.A, "A", 2, refs_ok=True).status_code == 200
+    kept = api.store.deleted()
+    assert len(kept) == 1 and kept[0].block_uuid == g.A.uuid and kept[0].page == "Notes"
+    tree = kept[0].snapshot["tree"]
+    assert tree["content"] == "A" and [c["content"] for c in tree["children"]] == ["A1", "A2"]
+    assert kept[0].snapshot["parent"] is None
+
+
+def test_a_trash_that_cannot_keep_stops_the_delete(api, g, monkeypatch):
+    from mcp_server_logseq.rest.devices import StateError
+
+    def full(*a, **k):
+        raise StateError("disk full")
+
+    monkeypatch.setattr(api.store, "keep_deleted", full)
+    assert delete(api, g.C, "C", 0).status_code == 500
+    assert "C" in g.top()
+
+
 def test_delete_body_is_checked(api, g):
     assert api.request("DELETE", f"/app/v1/blocks/{g.C.uuid}", json={"base": "C"}).status_code == 400
+    assert delete(api, g.C, "C", 0, digest="nothex").status_code == 400
     assert delete(api, g.C, "C", -1).status_code == 400
     assert delete(api, g.C, "C", True).status_code == 400
     assert delete(api, g.C, "C", 0, refs_ok="yes").status_code == 400
@@ -261,3 +350,23 @@ def test_move_targets_are_checked(api, g):
 def test_a_move_logseq_does_not_do_is_502(api, g):
     g.fake.misplace_moves = True
     assert move(api, g.C, after=g.A.uuid).status_code == 502
+
+
+def test_a_move_logseq_does_otherwise_is_502(api, g, monkeypatch):
+    real = g.fake._moveBlock
+    monkeypatch.setattr(g.fake, "_moveBlock", lambda src, target, opts=None: real(src, target, {"children": True}))
+    assert move(api, g.C, after=g.A.uuid).status_code == 502
+    assert move(api, g.D, before=g.B.uuid).status_code == 502
+
+
+def test_top_level_moves(api, g):
+    assert move(api, g.D, before=g.A.uuid).status_code == 200
+    assert g.top() == ["D", "A", "B", "C"]
+    assert move(api, g.D, after=g.C.uuid).status_code == 200
+    assert g.top() == ["A", "B", "C", "D"]
+    assert move(api, g.A1, after=g.D.uuid).status_code == 200  # out of A, to the top
+    assert g.top() == ["A", "B", "C", "D", "A1"] and g.kids(g.A) == ["A2"]
+
+
+def test_move_under_a_properties_block_is_refused(api, g):
+    assert err(move(api, g.P1, parent=g.P.uuid)) == "unsupported"
