@@ -345,12 +345,16 @@ def _load_env_file(explicit: Optional[str]) -> Optional[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "init":  # its own sources only: flags, the environment, the env file
+        if args.env_file:       # next to its config
+            print("kvali: init reads and writes the env file next to its config (--config)",
+                  file=sys.stderr)
+            return 1
+        return wizard.run_init(args)
     problem = _load_env_file(args.env_file)
     if problem:
         print(f"kvali: {problem}", file=sys.stderr)
         return 1
-    if args.command == "init":  # its own sources only: flags, the environment, its env file
-        return wizard.run_init(args)
     load_dotenv()
     try:
         store = DeviceStore(args.state_dir or default_state_dir(), create=False)

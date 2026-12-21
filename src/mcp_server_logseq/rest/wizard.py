@@ -12,8 +12,11 @@ Steps, each skipped when it is already done:
    address (it can stay empty and go into the config later).
 3. Files: `config.toml` with the recommended setup (worklog, agent memory, audit
    lines, the app's address) and, next to it, `env` (owner-only) with the server's
-   settings and secrets, a fresh MCP token among them; the App API's state. An
-   existing file is left alone unless --force, which keeps the old one as `.bak`.
+   settings and secrets, a fresh MCP token among them; the App API's state. On a
+   re-run the env file decides (ports, state, tokens); a refused Logseq token or a
+   missing setting is fixed in place, an empty `public_url` filled in. --force
+   rewrites both files from scratch, keeping the old ones as backups and carrying
+   over the MCP token, ports, state dir and lines added by hand.
 4. The server at login: a launchd agent on macOS, a systemd user unit on Linux,
    both running `mcp-server-logseq --env-file <env>`; it waits for the App API.
 5. A phone: `kvali pair` right here, QR included.
@@ -28,17 +31,21 @@ from __future__ import annotations
 import argparse
 import datetime
 import getpass
+import io
 import json
 import logging
 import os
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -205,13 +212,21 @@ def _json_of(argv: list[str]) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def tailnet_name(cli: str) -> Optional[str]:
-    """This machine's MagicDNS name (`mac.tailnet.ts.net`) when Tailscale is up."""
+@dataclass
+class Tailnet:
+    host: str  # this machine's MagicDNS name, mac.tailnet.ts.net
+    https: bool  # HTTPS certificates are on for the tailnet
+
+
+def tailnet(cli: str) -> Optional[Tailnet]:
+    """This machine on its tailnet, when Tailscale is up."""
     status = _json_of([cli, "status", "--json"])
     if not status or status.get("BackendState") != "Running":
         return None
     name = str((status.get("Self") or {}).get("DNSName") or "").rstrip(".").lower()
-    return name or None
+    if not name:
+        return None
+    return Tailnet(host=name, https=bool(status.get("CertDomains")))
 
 
 def _proxies_to(target: str, app_port: int) -> bool:
@@ -223,21 +238,27 @@ def _proxies_to(target: str, app_port: int) -> bool:
     return parts.hostname in ("127.0.0.1", "localhost") and port == app_port and parts.path in ("", "/")
 
 
-def serve_port(cli: str, host: str, app_port: int) -> tuple[Optional[int], bool]:
-    """Where `tailscale serve` can put the App API: (port, already there?).
-    (None, False) when all three HTTPS ports serve something else."""
-    status = _json_of([cli, "serve", "status", "--json"]) or {}
+@dataclass
+class Serve:
+    port: Optional[int]  # None: all three HTTPS ports serve something else
+    there: bool = False  # it already serves the App API
+    public: bool = False  # … through Funnel, to the whole internet
+
+
+def serve_port(status: dict, host: str, app_port: int) -> Serve:
+    """Where `tailscale serve` can put the App API, from `tailscale serve status --json`."""
     web = status.get("Web") or {}
     tcp = status.get("TCP") or {}
+    funnel = status.get("AllowFunnel") or {}
     for port in SERVE_PORTS:
         handlers = (web.get(f"{host}:{port}") or {}).get("Handlers") or {}
         root = handlers.get("/") or {}
         if _proxies_to(str(root.get("Proxy") or ""), app_port) and len(handlers) == 1:
-            return port, True
+            return Serve(port, there=True, public=bool(funnel.get(f"{host}:{port}")))
     for port in SERVE_PORTS:
         if str(port) not in tcp and f"{host}:{port}" not in web:
-            return port, False
-    return None, False
+            return Serve(port)
+    return Serve(None)
 
 
 def https_url(host: str, port: int) -> str:
@@ -248,7 +269,7 @@ def run_serve(cli: str, port: int, app_port: int) -> bool:
     """`tailscale serve --bg`, its output on the terminal (it may print a link to
     turn HTTPS on for the tailnet and wait for it)."""
     argv = [cli, "serve", "--bg", f"--https={port}", f"http://127.0.0.1:{app_port}"]
-    say("$ tailscale " + " ".join(argv[1:]))
+    say("$ " + " ".join(shlex.quote(a) for a in argv))
     try:
         done = RUN(argv, timeout=300)
     except subprocess.TimeoutExpired:
@@ -265,23 +286,33 @@ def run_serve(cli: str, port: int, app_port: int) -> bool:
 
 
 def toml_str(value: str) -> str:
-    return json.dumps(value)  # a JSON string is a valid TOML basic string
+    # A JSON string is a TOML basic string, as long as characters outside the BMP
+    # stay themselves: TOML has no surrogate-pair escapes.
+    return json.dumps(value, ensure_ascii=False)
 
 
 _BARE = re.compile(r"[A-Za-z0-9_./:@%+,=~-]*")
 
 
 def env_value(name: str, value: str) -> str:
-    """A value as python-dotenv reads it back unchanged."""
+    """`value` written so that python-dotenv (the server's --env-file) reads it back
+    unchanged, or a SetupError."""
     if "\n" in value or "\r" in value:
         raise SetupError(f"{name}: one line only")
+    if "${" in value:  # dotenv expands ${VAR} even in single quotes
+        raise SetupError(f"{name}: a value with '${{' can't go into the env file; choose another")
     if _BARE.fullmatch(value):
-        return value
-    if "'" not in value:
-        return f"'{value}'"  # literal: no escapes, no ${VAR}
-    if not any(c in value for c in '"\\$'):
-        return f'"{value}"'  # nothing in it that double quotes would change
-    raise SetupError(f"{name}: a value with a ' and one of \" \\ $ is not supported")
+        text = value
+    else:  # in single quotes dotenv reads \\ as \ and \' as '
+        text = "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    back = dotenv_values(stream=io.StringIO(f"X={text}\n"), interpolate=False).get("X")
+    if back != value:
+        raise SetupError(f"{name}: this value can't be written to the env file unchanged")
+    return text
+
+
+def read_env(path: Path) -> dict[str, str]:
+    return {k: v or "" for k, v in dotenv_values(path, interpolate=False).items()}
 
 
 def config_text(*, public_url: str, files_path: Optional[str], has_rg: bool, today: str) -> str:
@@ -359,7 +390,8 @@ public_url = {toml_str(public_url)}
 """
 
 
-def env_text(values: dict[str, str], today: str) -> str:
+def env_text(values: dict[str, str], extra: dict[str, str], today: str) -> str:
+    """The env file: the server's settings, then lines kept from an older file."""
     lines = [
         f"# logseq-mcp settings and secrets, written by `kvali init` on {today}.",
         "# Owner-only: never commit or share this file. The server reads it",
@@ -377,17 +409,22 @@ def env_text(values: dict[str, str], today: str) -> str:
         if name in notes:
             lines.append(notes[name])
         lines.append(f"{name}={env_value(name, value)}")
-    lines += [
-        "# Optional: a Tailscale OAuth client (scopes auth_keys, devices:core) puts a",
-        "# one-time Tailscale key in the pairing QR, so the phone needs no Tailscale app.",
-        f"# {tailscale.ENV_CLIENT_ID}=",
-        f"# {tailscale.ENV_CLIENT_SECRET}=",
-    ]
+    if extra:
+        lines.append("# Kept from the previous file:")
+        lines += [f"{name}={env_value(name, value)}" for name, value in extra.items()]
+    if tailscale.ENV_CLIENT_ID not in extra:
+        lines += [
+            "# Optional: a Tailscale OAuth client (scopes auth_keys, devices:core) puts a",
+            "# one-time Tailscale key in the pairing QR, so the phone needs no Tailscale app.",
+            f"# {tailscale.ENV_CLIENT_ID}=",
+            f"# {tailscale.ENV_CLIENT_SECRET}=",
+        ]
     return "\n".join(lines) + "\n"
 
 
 def update_env(path: Path, values: dict[str, str]) -> None:
     """Set `values` in an existing env file, keeping its other lines (owner-only)."""
+    path = path.resolve()  # a symlinked file stays a symlink
     lines = path.read_text(encoding="utf-8").splitlines()
     left = dict(values)
     for i, line in enumerate(lines):
@@ -403,20 +440,57 @@ def update_env(path: Path, values: dict[str, str]) -> None:
     os.replace(tmp, path)
 
 
-def write_file(path: Path, text: str, *, mode: int, force: bool) -> Optional[Path]:
-    """Write `text` to a new file with `mode`; with `force` an existing one is moved
-    to `<name>.bak` first (returned). The file never exists with a wider mode."""
+def backup_name(path: Path) -> Path:
+    """`<name>.bak-<time>`, never one that exists: a second --force keeps the first backup."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}.bak-{stamp}")
+    n = 1
+    while candidate.exists():
+        n += 1
+        candidate = path.with_name(f"{path.name}.bak-{stamp}-{n}")
+    return candidate
+
+
+def write_file(path: Path, text: str, *, mode: int) -> Optional[Path]:
+    """Write `text` to `path` with `mode`; an existing file is moved to a backup first
+    (returned). The new file never exists with a wider mode."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup = None
     if path.exists():
-        if not force:
-            raise SetupError(f"{path} exists")
-        backup = path.with_name(path.name + ".bak")
+        backup = backup_name(path)
         os.replace(path, backup)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
     return backup
+
+
+def restore(path: Path, backup: Optional[Path]) -> None:
+    path.unlink(missing_ok=True)
+    if backup is not None:
+        os.replace(backup, path)
+
+
+_EMPTY_URL = re.compile(r'^public_url = ""[ \t]*$', re.MULTILINE)
+
+
+def set_public_url(config: Path, url: str) -> bool:
+    """Fill the empty `public_url = ""` line a wizard-written config has; False when
+    there is no such single line (a config written by hand)."""
+    text = config.read_text(encoding="utf-8")
+    if len(_EMPTY_URL.findall(text)) != 1:
+        return False
+    tmp = config.with_name(config.name + ".tmp")
+    tmp.write_text(_EMPTY_URL.sub(lambda _: f"public_url = {toml_str(url)}", text), encoding="utf-8")
+    try:
+        if load_config(tmp).app.public_url != url:
+            raise ConfigError("public_url did not take")
+    except ConfigError:
+        tmp.unlink(missing_ok=True)
+        return False
+    os.chmod(tmp, stat.S_IMODE(config.stat().st_mode))
+    os.replace(tmp, config)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +514,18 @@ def ephemeral(program: Path) -> bool:
     return any(part.startswith("archive-v") for part in program.parts)
 
 
+def service_supported() -> bool:
+    return PLATFORM == "darwin" or (PLATFORM.startswith("linux") and WHICH("systemctl") is not None)
+
+
+def _service_path() -> list[str]:
+    path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    rg = WHICH("rg")
+    if rg and str(Path(rg).parent) not in path:
+        path.insert(0, str(Path(rg).parent))  # file search runs ripgrep
+    return path
+
+
 def launchd_paths() -> tuple[Path, Path]:
     home = HOME()
     return (
@@ -449,10 +535,6 @@ def launchd_paths() -> tuple[Path, Path]:
 
 
 def launchd_plist(program: Path, env_file: Path, log: Path) -> bytes:
-    path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-    rg = WHICH("rg")
-    if rg and str(Path(rg).parent) not in path:
-        path.insert(0, str(Path(rg).parent))  # file search runs ripgrep
     return plistlib.dumps(
         {
             "Label": LAUNCHD_LABEL,
@@ -460,7 +542,7 @@ def launchd_plist(program: Path, env_file: Path, log: Path) -> bytes:
             "RunAtLoad": True,
             "KeepAlive": True,
             "ThrottleInterval": 30,
-            "EnvironmentVariables": {"PATH": ":".join(path)},
+            "EnvironmentVariables": {"PATH": ":".join(_service_path())},
             "StandardOutPath": str(log),
             "StandardErrorPath": str(log),
         }
@@ -472,17 +554,19 @@ def systemd_path() -> Path:
     return Path(base) / "systemd" / "user" / SYSTEMD_UNIT
 
 
-def _quote_systemd(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def _systemd_quote(value: str) -> str:
+    """A quoted word for a unit file: C escapes, and % and $ doubled."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+    return f'"{escaped}"'
 
 
 def systemd_unit(program: Path, env_file: Path) -> str:
     return (
         "[Unit]\n"
-        "Description=logseq-mcp: MCP server and the Kvali App API\n"
-        "After=network-online.target\n\n"
+        "Description=logseq-mcp: MCP server and the Kvali App API\n\n"
         "[Service]\n"
-        f"ExecStart={_quote_systemd(str(program))} --env-file {_quote_systemd(str(env_file))}\n"
+        f"Environment={_systemd_quote('PATH=' + ':'.join(_service_path()))}\n"
+        f"ExecStart={_systemd_quote(str(program))} --env-file {_systemd_quote(str(env_file))}\n"
         "Restart=on-failure\n"
         "RestartSec=10\n\n"
         "[Install]\n"
@@ -491,22 +575,25 @@ def systemd_unit(program: Path, env_file: Path) -> str:
 
 
 def _run_quiet(argv: list[str]) -> subprocess.CompletedProcess:
-    return RUN(argv, capture_output=True, text=True, timeout=30)
+    try:
+        return RUN(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(argv, 1, "", str(exc))
 
 
 def launchd_loaded() -> bool:
     return _run_quiet(["launchctl", "print", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"]).returncode == 0
 
 
-def install_launchd(program: Path, env_file: Path) -> Path:
-    """Write the agent and (re)load it; returns the log file."""
+def install_launchd(program: Path, env_file: Path) -> None:
+    """Write the agent and (re)load it."""
     plist, log = launchd_paths()
     plist.parent.mkdir(parents=True, exist_ok=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     target = f"gui/{os.getuid()}"
     if launchd_loaded():
         _run_quiet(["launchctl", "bootout", f"{target}/{LAUNCHD_LABEL}"])
-        for _ in range(20):  # bootout finishes in the background
+        for _ in range(40):  # bootout finishes in the background
             if not launchd_loaded():
                 break
             SLEEP(0.25)
@@ -515,9 +602,15 @@ def install_launchd(program: Path, env_file: Path) -> Path:
     os.chmod(tmp, 0o644)
     os.replace(tmp, plist)
     done = _run_quiet(["launchctl", "bootstrap", target, str(plist)])
+    if done.returncode != 0:  # once more: a slow bootout fails the first try
+        SLEEP(1.0)
+        done = _run_quiet(["launchctl", "bootstrap", target, str(plist)])
     if done.returncode != 0:
-        raise SetupError(f"launchctl bootstrap failed: {(done.stderr or done.stdout).strip()}")
-    return log
+        raise SetupError(
+            f"launchctl bootstrap failed: {(done.stderr or done.stdout).strip()}\n"
+            "launchd starts it in your login session: run kvali init in a terminal on the "
+            "Mac itself (not over SSH), or pass --no-service and start the server yourself."
+        )
 
 
 def install_systemd(program: Path, env_file: Path) -> None:
@@ -563,11 +656,40 @@ def wait_for_app_api(app_port: int, tries: int = 40) -> bool:
     return False
 
 
-def tail(path: Path, lines: int = 15) -> str:
+def log_size(path: Path) -> int:
     try:
-        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def log_since(path: Path, offset: int, lines: int = 15) -> str:
+    """The last `lines` lines written to the log after `offset`."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            text = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def stop_commands() -> str:
+    if PLATFORM == "darwin":
+        plist = launchd_paths()[0]
+        return (
+            f"launchctl bootout gui/{os.getuid()}/{LAUNCHD_LABEL} && rm {shlex.quote(str(plist))}"
+        )
+    return (
+        f"systemctl --user disable --now {SYSTEMD_UNIT} && "
+        f"rm {shlex.quote(str(systemd_path()))}"
+    )
+
+
+def restart_command() -> str:
+    if PLATFORM == "darwin":
+        return f"launchctl kickstart -k gui/{os.getuid()}/{LAUNCHD_LABEL}"
+    return f"systemctl --user restart {SYSTEMD_UNIT}"
 
 
 # ---------------------------------------------------------------------------
@@ -583,23 +705,68 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
             "Set up logseq-mcp on this computer: check Logseq's HTTP API, write the "
             "config and an owner-only env file, start the server at login, give the "
             "App API an HTTPS address (Tailscale or your own) and pair a phone. "
-            "Asks before every change to the system."
+            "Asks before every change to the system; run it again any time."
         ),
     )
     init.add_argument("--logseq-url", help=f"Logseq's HTTP API (default: LOGSEQ_API_URL, else {DEFAULT_LOGSEQ_URL})")
     init.add_argument("--public-url", help="the server's HTTPS address for the phone (skips the Tailscale step)")
-    init.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"MCP port on 127.0.0.1 (default {DEFAULT_PORT})")
-    init.add_argument("--app-port", type=int, default=DEFAULT_APP_PORT, help=f"App API port on 127.0.0.1 (default {DEFAULT_APP_PORT})")
-    init.add_argument("--config", help=f"config file to write (default {default_config_path()}); the env file goes next to it")
+    init.add_argument("--port", type=int, help=f"MCP port on 127.0.0.1 (default {DEFAULT_PORT})")
+    init.add_argument("--app-port", type=int, help=f"App API port on 127.0.0.1 (default {DEFAULT_APP_PORT})")
+    init.add_argument("--config", help=f"config file (default {default_config_path()}); the env file is next to it")
     init.add_argument("--no-service", action="store_true", help="don't start the server at login")
     init.add_argument("--no-pair", action="store_true", help="don't pair a phone now")
     init.add_argument("-y", "--yes", action="store_true", help="yes to every question (no prompts)")
-    init.add_argument("--force", action="store_true", help="rewrite existing config and env files (old ones kept as .bak)")
+    init.add_argument(
+        "--force", action="store_true",
+        help=(
+            "rewrite the config and env files from scratch (the old ones are kept as backups; "
+            "the MCP token, ports, state and lines you added to env are carried over)"
+        ),
+    )
 
 
-def _check_port(value: int, flag: str) -> None:
-    if not 0 < value < 65536:
+def _port(value: Optional[int], flag: str) -> Optional[int]:
+    if value is not None and not 0 < value < 65536:
         raise SetupError(f"{flag} must be 1–65535")
+    return value
+
+
+def _ports(args: argparse.Namespace, existing: dict[str, str], env_path: Path) -> tuple[int, int]:
+    """The flag on a first run or with --force; otherwise what the env file says (a
+    different flag is an error rather than silently ignored)."""
+    chosen = []
+    for flag, given, name, default in (
+        ("--port", _port(args.port, "--port"), "LOGSEQ_MCP_PORT", DEFAULT_PORT),
+        ("--app-port", _port(args.app_port, "--app-port"), "LOGSEQ_MCP_APP_PORT", DEFAULT_APP_PORT),
+    ):
+        try:
+            old = int(existing[name]) if existing.get(name) else None
+        except ValueError:
+            raise SetupError(f"{env_path}: {name} is not a number") from None
+        if given is not None and old is not None and given != old and not args.force:
+            raise SetupError(
+                f"{env_path} sets {name}={old}; to change it: kvali init --force {flag} {given}"
+            )
+        chosen.append(given if given is not None else old if old is not None else default)
+    if chosen[0] == chosen[1]:
+        raise SetupError("the MCP port and the App API port must differ")
+    return chosen[0], chosen[1]
+
+
+def _state_dir(args: argparse.Namespace, existing: dict[str, str], env_path: Path) -> Path:
+    """The env file's state dir on a re-run: the server uses that one, so pairing
+    codes must go there too."""
+    given = Path(args.state_dir).expanduser() if args.state_dir else None
+    old = existing.get("LOGSEQ_MCP_STATE_DIR")
+    if old:
+        old_path = Path(old).expanduser()
+        if given is not None and given != old_path and not args.force:
+            raise SetupError(
+                f"{env_path} sets LOGSEQ_MCP_STATE_DIR={old}; to change it: "
+                f"kvali --state-dir {shlex.quote(str(given))} init --force"
+            )
+        return given or old_path
+    return given or default_state_dir()
 
 
 def _ask_logseq(ask: Asker, url: str, token: str) -> tuple[str, str, Graph]:
@@ -626,33 +793,48 @@ def _ask_public_url(ask: Asker, app_port: int) -> str:
     from .cli import Failed, public_url
 
     cli = tailscale_cli()
-    host = tailnet_name(cli) if cli else None
-    if host:
-        port, there = serve_port(cli, host, app_port)
-        if port is not None and there:
-            url = https_url(host, port)
+    net = tailnet(cli) if cli else None
+    status = _json_of([cli, "serve", "status", "--json"]) if cli and net else None
+    if net and status is not None:
+        serve = serve_port(status, net.host, app_port)
+        url = https_url(net.host, serve.port) if serve.port is not None else ""
+        if serve.there:
             say(f"✓ Tailscale already serves the App API at {url}")
+            if serve.public:
+                say("  Note: through Funnel, so it is reachable from the whole internet.")
             return url
-        if port is not None:
-            url = https_url(host, port)
+        if serve.port is None:
+            say(f"Tailscale serve already uses ports {', '.join(map(str, SERVE_PORTS))} on {net.host}.")
+        else:
             say(
-                f"Tailscale is running here ({host}). `tailscale serve` can give the App API "
+                f"Tailscale is running here ({net.host}). `tailscale serve` can give the App API "
                 f"the address {url}: reachable only from your tailnet, with a certificate "
                 "Tailscale gets and renews (the name goes into the public certificate log)."
             )
+            if not net.https:
+                say(
+                    "HTTPS certificates are off for your tailnet: turn them on in the admin "
+                    "console (DNS → HTTPS Certificates); tailscale serve also prints a link."
+                )
+            manual = (
+                f"  {shlex.quote(cli)} serve --bg --https={serve.port} http://127.0.0.1:{app_port}\n"
+                f"then run kvali init again."
+            )
+            if not net.https and ask.yes:
+                say(f"Skipped with --yes (it would wait for that). Once they are on:\n{manual}")
+                return ""
             if ask.confirm(f"Serve the App API at {url}?"):
-                if run_serve(cli, port, app_port):
+                if run_serve(cli, serve.port, app_port):
                     say(f"✓ {url} → http://127.0.0.1:{app_port}")
                     return url
-                say(
-                    "✗ tailscale serve did not finish. Turn on HTTPS for your tailnet (the "
-                    "link above, or admin console → DNS → HTTPS certificates) and run:\n"
-                    f"  tailscale serve --bg --https={port} http://127.0.0.1:{app_port}\n"
-                    f"then set [app] public_url = \"{url}\" in the config."
+                hint = (
+                    " On Linux it may need root: sudo tailscale set --operator=$USER."
+                    if PLATFORM.startswith("linux") else ""
                 )
+                say(f"✗ tailscale serve did not finish.{hint} Run it yourself:\n{manual}")
                 return ""
-        else:
-            say(f"Tailscale serve already uses ports {', '.join(map(str, SERVE_PORTS))} on {host}.")
+    elif net:
+        say("Could not read `tailscale serve status`; not touching Tailscale.")
     else:
         say(
             "The phone reaches the server over HTTPS. Two ways: Tailscale (install it here "
@@ -660,7 +842,7 @@ def _ask_public_url(ask: Asker, app_port: int) -> str:
             f"proxy or tunnel with a trusted certificate forwarding to http://127.0.0.1:{app_port}."
         )
     while True:
-        raw = ask.text("The server's HTTPS address (empty: later, in the config)", "")
+        raw = ask.text("The server's HTTPS address (empty: later, run kvali init again)", "")
         if not raw:
             return ""
         try:
@@ -684,110 +866,167 @@ def run_init(args: argparse.Namespace) -> int:
         return 130
 
 
+REQUIRED_ENV = (
+    "LOGSEQ_API_URL", "LOGSEQ_API_TOKEN", "LOGSEQ_MCP_HTTP_TOKEN", "LOGSEQ_MCP_TRANSPORT",
+    "LOGSEQ_MCP_HOST", "LOGSEQ_MCP_PORT", "LOGSEQ_MCP_APP_HOST", "LOGSEQ_MCP_APP_PORT",
+    "LOGSEQ_MCP_CONFIG", "LOGSEQ_MCP_STATE_DIR",
+)
+
+
 def _init(args: argparse.Namespace) -> int:
+    from .cli import Failed, _pair, public_url
+
     if not args.yes and not sys.stdin.isatty():
         raise SetupError("not a terminal: run it in a terminal, or pass --yes")
-    _check_port(args.port, "--port")
-    _check_port(args.app_port, "--app-port")
-    if args.port == args.app_port:
-        raise SetupError("--port and --app-port must differ")
     ask = Asker(args.yes)
     today = datetime.date.today().isoformat()
     config_path = Path(args.config).expanduser() if args.config else default_config_path()
     env_path = config_path.with_name("env")
-    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
-    from .cli import Failed, public_url
+    env_exists = env_path.exists()
+    existing = read_env(env_path) if env_exists else {}
+    port, app_port = _ports(args, existing, env_path)
+    state_dir = _state_dir(args, existing, env_path)
+    for name in (tailscale.ENV_CLIENT_ID, tailscale.ENV_CLIENT_SECRET):
+        if existing.get(name) and not os.getenv(name):
+            os.environ[name] = existing[name]  # an OAuth client added to the env file
+
+    # Everything that can stop the service step is checked before anything changes.
+    service = not args.no_service and service_supported()
+    ours = service and service_running()
+    program: Optional[Path] = None
+    if service:
+        if not ours:
+            busy = [p for p in (port, app_port) if port_busy(p)]
+            if busy:
+                raise SetupError(
+                    f"port {', '.join(map(str, busy))} on 127.0.0.1 is in use by another "
+                    "program (another logseq-mcp?): stop it, choose other ports (--port, "
+                    "--app-port), or pass --no-service"
+                )
+        program = server_program()
+        if ephemeral(program):
+            raise SetupError(
+                "kvali runs from uvx's cache, which can go away; install it first:\n"
+                f"  uv tool install --python 3.12 git+{REPO}\n  kvali init"
+            )
 
     say("Setting up logseq-mcp: the MCP server for your agents and the Kvali app's API.")
 
     # 1. Logseq ---------------------------------------------------------------
     step("Logseq")
-    existing = {}
-    if env_path.exists() and not args.force:
-        existing = {k: v or "" for k, v in dotenv_values(env_path).items()}
-        say(f"Using {env_path} (exists; --force writes a new one).")
+    if env_exists:
+        say(f"Using {env_path}" + (" (--force: rewriting it)." if args.force else "."))
     url = (
         args.logseq_url
         or existing.get("LOGSEQ_API_URL")
         or os.getenv("LOGSEQ_API_URL")
-        or (DEFAULT_LOGSEQ_URL if (existing or ask.yes) else ask.text("Logseq HTTP API address", DEFAULT_LOGSEQ_URL))
+        or (DEFAULT_LOGSEQ_URL if ask.yes else ask.text("Logseq HTTP API address", DEFAULT_LOGSEQ_URL))
     )
-    token = existing.get("LOGSEQ_API_TOKEN") or os.getenv("LOGSEQ_API_TOKEN", "")
-    if token and not existing:
+    token = existing.get("LOGSEQ_API_TOKEN") or ""
+    if token:
+        say("Logseq token: from the env file.")
+    elif os.getenv("LOGSEQ_API_TOKEN"):
+        token = os.environ["LOGSEQ_API_TOKEN"]
         say("Logseq token: from LOGSEQ_API_TOKEN.")
     url, token, graph = _ask_logseq(ask, url, token)
     say(f"✓ Logseq answers: graph {graph.name!r}" + (f" at {graph.path}" if graph.path else ""))
-    if existing:
-        changed = {
-            name: value
-            for name, value in (("LOGSEQ_API_URL", url), ("LOGSEQ_API_TOKEN", token))
-            if existing.get(name) != value
-        }
-        if changed:
-            update_env(env_path, changed)
-            say(f"✓ updated {', '.join(changed)} in {env_path}")
-        try:
-            port = int(existing.get("LOGSEQ_MCP_PORT") or args.port)
-            app_port = int(existing.get("LOGSEQ_MCP_APP_PORT") or args.app_port)
-        except ValueError:
-            raise SetupError(f"{env_path}: a port is not a number") from None
-    else:
-        port, app_port = args.port, args.app_port
+    for name, value in (("LOGSEQ_API_URL", url), ("LOGSEQ_API_TOKEN", token)):
+        env_value(name, value)  # can it go into the env file? (before any file is written)
 
     # 2. The phone's way in ---------------------------------------------------
     step("The phone's way in (HTTPS)")
-    if config_path.exists() and not args.force:
+    old_app: Optional[AppCfg] = None
+    if config_path.exists():
         try:
-            app = load_config(config_path).app
+            old_app = load_config(config_path).app
         except ConfigError as exc:
-            raise SetupError(f"{config_path}: {exc}") from None
-        url_for_phone = app.public_url
-        say(f"Using {config_path} (exists; --force writes a new one).")
-        if url_for_phone:
-            say(f"Its address for the phone: {url_for_phone}")
-        else:
-            say("It has no [app] public_url yet: add the server's HTTPS address there.")
-            if args.public_url:
-                try:
-                    url_for_phone = public_url(args.public_url)
-                except Failed as exc:
-                    raise SetupError(str(exc)) from None
+            if not args.force:
+                raise SetupError(f"{config_path}: {exc}\n(kvali init --force writes a new one)") from None
+        if not args.force:
+            say(f"Using {config_path}.")
+    current = old_app.public_url if old_app else ""
+    if current:
+        url_for_phone = current
+        say(f"The address for the phone: {current}")
+        if args.public_url:
+            try:
+                differs = public_url(args.public_url) != current
+            except Failed:
+                differs = True
+            if differs:
+                say(f"--public-url is not used: the config has one; change [app] public_url in {config_path}.")
     elif args.public_url:
         try:
             url_for_phone = public_url(args.public_url)
         except Failed as exc:
             raise SetupError(str(exc)) from None
-        say(f"Address for the phone: {url_for_phone}")
+        say(f"The address for the phone: {url_for_phone}")
     else:
         url_for_phone = _ask_public_url(ask, app_port)
 
     # 3. Files ----------------------------------------------------------------
     step("Files")
-    if not (config_path.exists() and not args.force):
-        has_rg = WHICH("rg") is not None
+    changed = False
+    if not config_path.exists() or args.force:
         files_path = graph.path if graph.path and Path(graph.path).is_dir() else None
-        text = config_text(public_url=url_for_phone, files_path=files_path, has_rg=has_rg, today=today)
-        backup = write_file(config_path, text, mode=0o644, force=args.force)
+        if files_path is not None:
+            try:
+                files_path.encode("utf-8")
+            except UnicodeEncodeError:
+                files_path = None
+        text = config_text(
+            public_url=url_for_phone, files_path=files_path, has_rg=WHICH("rg") is not None, today=today
+        )
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:  # pragma: no cover - the template is tested
+            raise SetupError(f"could not write a valid config: {exc}") from None
+        backup = write_file(config_path, text, mode=0o644)
         try:
             load_config(config_path)
         except ConfigError as exc:  # pragma: no cover - the template is tested
+            restore(config_path, backup)
             raise SetupError(f"the written config does not load: {exc}") from None
-        say(f"✓ config: {config_path}" + (f" (old one: {backup})" if backup else ""))
-    if not existing:
-        values = {
-            "LOGSEQ_API_URL": url,
-            "LOGSEQ_API_TOKEN": token,
-            "LOGSEQ_MCP_HTTP_TOKEN": secrets.token_urlsafe(32),
-            "LOGSEQ_MCP_TRANSPORT": "streamable-http",
-            "LOGSEQ_MCP_HOST": "127.0.0.1",
-            "LOGSEQ_MCP_PORT": str(port),
-            "LOGSEQ_MCP_APP_HOST": "127.0.0.1",
-            "LOGSEQ_MCP_APP_PORT": str(app_port),
-            "LOGSEQ_MCP_CONFIG": str(config_path),
-            "LOGSEQ_MCP_STATE_DIR": str(state_dir),
+        say(f"✓ config: {config_path}" + (f" (the old one: {backup.name})" if backup else ""))
+        changed = True
+    elif not current and url_for_phone:
+        if set_public_url(config_path, url_for_phone):
+            say(f"✓ config: [app] public_url = {url_for_phone}")
+            changed = True
+        else:
+            say(f"Add this line to [app] in {config_path}:\n  public_url = {toml_str(url_for_phone)}")
+    app = load_config(config_path).app  # what pairing uses (its tailscale_tag included)
+
+    values = {
+        "LOGSEQ_API_URL": url,
+        "LOGSEQ_API_TOKEN": token,
+        "LOGSEQ_MCP_HTTP_TOKEN": existing.get("LOGSEQ_MCP_HTTP_TOKEN") or secrets.token_urlsafe(32),
+        "LOGSEQ_MCP_TRANSPORT": "streamable-http",
+        "LOGSEQ_MCP_HOST": existing.get("LOGSEQ_MCP_HOST") or "127.0.0.1",
+        "LOGSEQ_MCP_PORT": str(port),
+        "LOGSEQ_MCP_APP_HOST": existing.get("LOGSEQ_MCP_APP_HOST") or "127.0.0.1",
+        "LOGSEQ_MCP_APP_PORT": str(app_port),
+        "LOGSEQ_MCP_CONFIG": str(config_path),
+        "LOGSEQ_MCP_STATE_DIR": str(state_dir),
+    }
+    if not env_exists or args.force:
+        extra = {k: v for k, v in existing.items() if k not in values}
+        backup = write_file(env_path, env_text(values, extra, today), mode=0o600)
+        say(f"✓ secrets: {env_path} (owner-only)" + (f" (the old one: {backup.name})" if backup else ""))
+        if existing.get("LOGSEQ_MCP_HTTP_TOKEN"):
+            say("  The MCP token is the same as before: agents keep working.")
+        changed = True
+    else:
+        updates = {
+            name: values[name]
+            for name in REQUIRED_ENV
+            if (name in ("LOGSEQ_API_URL", "LOGSEQ_API_TOKEN") and existing.get(name) != values[name])
+            or not existing.get(name)
         }
-        backup = write_file(env_path, env_text(values, today), mode=0o600, force=args.force)
-        say(f"✓ secrets: {env_path} (owner-only)" + (f" (old one: {backup})" if backup else ""))
+        if updates:
+            update_env(env_path, updates)
+            say(f"✓ set {', '.join(updates)} in {env_path}")
+            changed = True
     try:
         store = DeviceStore(state_dir)
     except StateError as exc:
@@ -796,32 +1035,36 @@ def _init(args: argparse.Namespace) -> int:
 
     # 4. The server -----------------------------------------------------------
     step("The server")
+    manual = f"mcp-server-logseq --env-file {shlex.quote(str(env_path))}"
     running = False
-    log: Optional[Path] = None
-    service = PLATFORM == "darwin" or (PLATFORM.startswith("linux") and WHICH("systemctl"))
-    manual = f"mcp-server-logseq --env-file {env_path}"
-    if args.no_service:
-        say(f"Start it yourself: {manual}")
-    elif not service:
-        say(f"No launchd or systemd here: start it yourself, e.g. at login: {manual}")
+    failed = False
+    if not service:
+        running = wait_for_app_api(app_port, tries=1)
+        if running:
+            say(f"✓ a server answers on 127.0.0.1:{app_port}" + (" (restart it to use the new settings)" if changed else ""))
+        elif args.no_service:
+            say(f"Start it yourself: {manual}")
+        else:
+            say(f"No launchd or systemd here: start it yourself, e.g. at login: {manual}")
     else:
-        ours = service_running()
-        busy = [p for p in (port, app_port) if port_busy(p)] if not ours else []
-        if busy:
-            raise SetupError(
-                f"port {', '.join(map(str, busy))} on 127.0.0.1 is in use by another program: "
-                "stop it, or run kvali init --force --port N --app-port M"
-            )
-        program = server_program()
-        if ephemeral(program):
-            raise SetupError(
-                "kvali runs from uvx's cache, which can go away; install it first:\n"
-                f"  uv tool install git+{REPO}\n  kvali init"
-            )
         how = "launchd" if PLATFORM == "darwin" else "a systemd user unit"
-        if ask.confirm(f"Start the server now and at every login ({how})?"):
+        if ours and not changed:
+            question = None
+            running = wait_for_app_api(app_port, tries=4)
+            if running:
+                say(f"✓ the server runs ({how}); nothing changed.")
+            else:
+                question = f"The server ({how}) does not answer. Restart it?"
+        elif ours:
+            question = "Restart the server to use the new settings?"
+        else:
+            question = f"Start the server now and at every login ({how})?"
+        if question and ask.confirm(question):
+            assert program is not None
+            log = launchd_paths()[1] if PLATFORM == "darwin" else None
+            offset = log_size(log) if log else 0
             if PLATFORM == "darwin":
-                log = install_launchd(program, env_path)
+                install_launchd(program, env_path)
             else:
                 install_systemd(program, env_path)
             say("Waiting for the server…")
@@ -829,60 +1072,59 @@ def _init(args: argparse.Namespace) -> int:
             if running:
                 say(f"✓ the server runs: MCP http://127.0.0.1:{port}/mcp, App API http://127.0.0.1:{app_port}/app/v1")
             else:
+                failed = True
                 where = f"its log, {log}" if log else f"journalctl --user -u {SYSTEMD_UNIT}"
                 say(f"✗ the server did not answer within 20 s; see {where}")
                 if log:
-                    say(tail(log))
-        else:
-            say(f"Start it yourself: {manual}")
+                    say(log_since(log, offset))
+        elif question:
+            say(f"Later: {restart_command() if ours else manual}")
 
     # 5. A phone --------------------------------------------------------------
     pair_later = args.no_pair  # said in Done; the phone step says it itself otherwise
     if not args.no_pair:
         step("The phone")
         if not url_for_phone:
-            say("Pair later, once the config has [app] public_url: kvali pair --name iPhone")
+            say("Pair once the phone has an address: run kvali init again, or set [app] public_url and run kvali pair --name iPhone")
         elif not running:
             say("Pair once the server runs: kvali pair --name iPhone")
         elif not ask.confirm("Pair a phone now (Kvali app: scan the QR with the camera)?"):
             pair_later = True
         else:
-            name = ask.text("Device name", "iPhone")
-            from .cli import _is_tailnet, _pair
+            from .cli import _is_tailnet
 
+            name = ask.text("Device name", "iPhone")
             keyless = tailscale.from_env() is None
+            if keyless and _is_tailnet(url_for_phone):
+                say("The phone needs the Tailscale app, signed in to the same tailnet.")
             pair_args = argparse.Namespace(
                 name=name, platform="ios", ttl=600, url=url_for_phone, no_key=keyless
             )
-            if keyless and _is_tailnet(url_for_phone):
-                say("The phone needs the Tailscale app, signed in to the same tailnet.")
-
             try:
-                _pair(store, pair_args, app=AppCfg(public_url=url_for_phone))
+                _pair(store, pair_args, app=app.model_copy(update={"public_url": url_for_phone}))
             except (Failed, StateError) as exc:
                 raise SetupError(str(exc)) from None
 
     # Done ----------------------------------------------------------------------
-    step("Done")
+    step("Done" if not failed else "Not done: the server does not run")
     mcp_url = f"http://127.0.0.1:{port}/mcp"
+    token_cmd = f"sed -n 's/^LOGSEQ_MCP_HTTP_TOKEN=//p' {shlex.quote(str(env_path))}"
     say("Agents on this computer — Claude Code:")
     say(
         f"  claude mcp add logseq --scope user --transport http {mcp_url} \\\n"
-        f"    --header \"Authorization: Bearer $(sed -n 's/^LOGSEQ_MCP_HTTP_TOKEN=//p' {env_path})\""
+        f"    --header \"Authorization: Bearer $({token_cmd})\""
     )
     say("  (other harnesses: the same URL and bearer token, from the env file)")
     say("New agent: Kvali app → Agents → +, then paste the text it gives into the agent's session.")
     if pair_later:
         say("A phone: kvali pair --name iPhone")
-    if PLATFORM == "darwin" and log:
-        say(
-            f"Restart after a config change: launchctl kickstart -k gui/{os.getuid()}/{LAUNCHD_LABEL}"
-            f"\nStop for good: launchctl bootout gui/{os.getuid()}/{LAUNCHD_LABEL} && rm {launchd_paths()[0]}"
-        )
-    elif running:
-        say(
-            f"Restart after a config change: systemctl --user restart {SYSTEMD_UNIT}\n"
-            "To keep it running while you are logged out: loginctl enable-linger"
-        )
+    if service:
+        say(f"Restart after a config change: {restart_command()}")
+        if PLATFORM.startswith("linux"):
+            say("To keep it running while you are logged out: loginctl enable-linger")
+        say(f"Remove the autostart: {stop_commands()}")
     say("Logseq must stay open with its HTTP API server on: the server works through it.")
+    if failed:
+        print("kvali init: the server did not start (see above)", file=sys.stderr)
+        return 1
     return 0

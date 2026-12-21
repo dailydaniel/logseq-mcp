@@ -100,13 +100,18 @@ kvali init
 - shows a QR for the Kvali app;
 - prints the `claude mcp add` line for your agents.
 
-It asks before each change to the system. It leaves existing files alone unless
-`--force`, which keeps the old ones as `.bak`. Run it again any time: steps that
-are done are skipped.
+It asks before each change to the system. Run it again any time:
+- it reuses the env file (ports, state, tokens);
+- it fixes a refused Logseq token or a missing setting in place;
+- it fills in the phone's address if it was left empty;
+- it pairs another phone.
+
+`--force` rewrites both files from scratch. The old ones are kept as timestamped
+backups. The MCP token, the ports and lines you added to `env` carry over.
 
 Flags:
 
-- `--yes`: no questions;
+- `--yes`: yes to every question, `tailscale serve` included;
 - `--no-service`, `--no-pair`: skip the server's autostart or the pairing;
 - `--public-url URL`: the App API's HTTPS address;
 - `--port N`, `--app-port N`: the server's ports.
