@@ -75,6 +75,56 @@ flowchart LR
   (Settings → Features → *HTTP APIs server*, then start it from the 🔌 menu).
 - An **authorization token** created in the HTTP API server settings.
 
+## Quick start: agents and the Kvali app
+
+On the Mac (or Linux machine) where Logseq runs:
+
+1. In Logseq: Settings → Features → **HTTP APIs server** on; in the 🔌 menu
+   start the server, tick its auto start and add an authorization token.
+2. Install the server and run the setup wizard:
+
+```bash
+uv tool install --python 3.12 git+https://github.com/dailydaniel/logseq-mcp   # no uv? brew install uv
+kvali init
+```
+
+`kvali init` checks Logseq's API and token, then:
+
+- writes `~/.config/logseq-mcp/config.toml` with the recommended setup: the
+  worklog, agent memory, audit lines in the journal;
+- writes `~/.config/logseq-mcp/env` (owner-only) with Logseq's token, a fresh
+  MCP token and the ports;
+- starts the server at login (launchd on macOS, a systemd user unit on Linux);
+- gives the App API an HTTPS address: `tailscale serve` when Tailscale runs here,
+  or your own address;
+- shows a QR for the Kvali app;
+- prints the `claude mcp add` line for your agents.
+
+It asks before each change to the system. Run it again any time:
+- it reuses the env file (ports, state, tokens);
+- it fixes a refused Logseq token or a missing setting in place;
+- it fills in the phone's address if it was left empty;
+- it pairs another phone.
+
+`--force` rewrites both files from scratch. The old ones are kept as timestamped
+backups. The MCP token, the ports and lines you added to `env` carry over. A
+backup of `env` holds the old secrets (owner-only, like `env`): delete it once
+you no longer need it.
+
+Flags:
+
+- `--yes`: yes to every question, `tailscale serve` included;
+- `--no-service`, `--no-pair`: skip the server's autostart or the pairing;
+- `--public-url URL`: the App API's HTTPS address;
+- `--port N`, `--app-port N`: the server's ports.
+
+Update: run the same `uv tool install` with `--force`, then restart the server:
+
+- macOS: `launchctl kickstart -k gui/$(id -u)/dev.kvali.logseq-mcp`;
+- Linux: `systemctl --user restart logseq-mcp`.
+
+Logseq must stay open: the server works through its HTTP API.
+
 ## Usage
 
 ### Claude Code
@@ -118,7 +168,10 @@ claude mcp add logseq --scope user --transport http http://<host>:8000/mcp \
 | CLI flag | `--api-key` | `--url` |
 
 The token is read from the environment or `--api-key`; it is never stored in
-code. A `.env` file is supported (see `.env.example`).
+code. A `.env` file is supported (see `.env.example`), and so is an explicit
+`--env-file PATH`: read first, variables already set win. The env file
+`kvali init` writes holds every setting the server needs:
+`mcp-server-logseq --env-file ~/.config/logseq-mcp/env`.
 
 ### Config file (optional)
 
@@ -203,6 +256,7 @@ content).
 ```bash
 mcp-server-logseq --transport streamable-http --port 8000 --app-port 8001
 # App API: http://127.0.0.1:8001/app/v1 — put an HTTPS front before it (below)
+kvali init                    # all of it on this computer, step by step (Quick start)
 kvali pair --name "iPhone"    # prints a one-time link + QR for the app (valid 10 min)
 kvali pair --name "iPhone" --no-key   # no Tailscale key even with an OAuth client set
 kvali devices                 # list
@@ -262,11 +316,15 @@ Env vars: `LOGSEQ_MCP_APP_PORT` (off when unset), `LOGSEQ_MCP_APP_HOST`
 write audit live in `state.sqlite3` there; default `~/.local/state/logseq-mcp`).
 The server creates the state file on start; `kvali` uses the same variable and
 refuses to run where no state file exists, so it never mints tokens the server
-can't see.
+can't see. `kvali` first reads the env file `kvali init` wrote
+(`~/.config/logseq-mcp/env`, or `--env-file`) when it exists, so after
+`kvali init` it finds the state, the config and an OAuth client added there by
+itself; variables already set win.
 
 ## Docker
 
-Build once:
+An alternative to `kvali init`'s service, for a host where you run containers
+anyway. Build once:
 
 ```bash
 docker build -t logseq-mcp .

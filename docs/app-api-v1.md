@@ -43,6 +43,10 @@ With a Tailscale key in the link the app is its own tailnet node (TailscaleKit
 inside the app, no system VPN); without one it reaches `url` by itself (the
 owner's own HTTPS address, or the Tailscale app on the phone).
 
+`kvali init` (README, Quick start) sets the server up and ends with a pairing
+like the one below: without an OAuth client it pairs with `--no-key`, a
+`*.ts.net` address included, and says the phone needs the Tailscale app.
+
 `kvali pair --name NAME [--platform ios] [--ttl 600] [--url URL] [--no-key]`
 (the `kvali` command ships with this package; run it where the server runs):
 1. Mints a one-time, pre-approved, non-ephemeral node auth key tagged

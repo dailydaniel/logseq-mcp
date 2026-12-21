@@ -113,8 +113,22 @@ def _run_streamable_http(
         raise SystemExit(code)
 
 
+def _env_file(argv: list[str]) -> Optional[str]:
+    """`--env-file`, read before the real parser: its defaults come from the environment."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file")
+    known, _ = pre.parse_known_args(argv)
+    return known.env_file
+
+
 def main() -> None:
     """CLI entry point for the Logseq MCP server."""
+    env_file = _env_file(sys.argv[1:])
+    if env_file is not None:
+        path = Path(env_file).expanduser()
+        if not path.is_file():
+            raise SystemExit(f"--env-file: no file {path}")
+        load_dotenv(path, override=False)  # variables already set win
     load_dotenv()
 
     parser = argparse.ArgumentParser(
@@ -122,6 +136,13 @@ def main() -> None:
             "MCP server for the Logseq local HTTP API "
             "(https://docs.logseq.com/#/page/local%20http%20server)"
         )
+    )
+    parser.add_argument(
+        "--env-file",
+        help=(
+            "read settings and secrets from this env file first (`kvali init` writes "
+            "~/.config/logseq-mcp/env); variables already set win"
+        ),
     )
     parser.add_argument("--api-key", help="Logseq API token")
     parser.add_argument("--url", help="Logseq API base URL")

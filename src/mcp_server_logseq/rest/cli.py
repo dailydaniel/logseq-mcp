@@ -1,5 +1,6 @@
-"""`kvali` — pair and manage the App API's devices on the server.
+"""`kvali` — set up the server, pair and manage the App API's devices.
 
+    kvali init                       set up the server on this computer (wizard.py)
     kvali pair --name NAME [--platform P] [--ttl S] [--url URL] [--no-key]
                                      print a one-time pairing link and its QR
     kvali devices                    list devices
@@ -8,7 +9,9 @@
     kvali audit [-n N]               the last N writes from the app (default 50)
 
 Run it where the server runs, with the same `LOGSEQ_MCP_STATE_DIR` (in Docker:
-`docker exec <container> uv run --no-dev kvali devices`). There is no revoke
+`docker exec <container> uv run --no-dev kvali devices`). `kvali` reads the env
+file `kvali init` writes (`~/.config/logseq-mcp/env`, or `--env-file`) when it
+exists; variables already set win. There is no revoke
 endpoint on purpose: a stolen phone must not be able to revoke the other devices.
 
 `pair` prints `kvali://pair?v=1&url=…&code=…&key=…` and a QR of it on stdout:
@@ -42,11 +45,12 @@ from pathlib import Path
 from typing import Optional, Sequence
 from urllib.parse import quote, urlsplit
 
+import dotenv
 import segno
 from dotenv import load_dotenv
 
 from ..config import AppCfg, ConfigError, default_config_path, load_config
-from . import tailscale
+from . import tailscale, wizard
 from .devices import (
     PAIR_TTL_MAX,
     PAIR_TTL_MIN,
@@ -166,14 +170,14 @@ def _keyless_note(url: str) -> str:
     )
 
 
-def _pair(store: DeviceStore, args: argparse.Namespace) -> int:
+def _pair(store: DeviceStore, args: argparse.Namespace, app: Optional[AppCfg] = None) -> int:
     try:
         name, platform = check_device(args.name, args.platform)
     except StateError as exc:
         raise Failed(str(exc)) from exc
     if not PAIR_TTL_MIN <= args.ttl <= PAIR_TTL_MAX:
         raise Failed(f"--ttl must be {PAIR_TTL_MIN}–{PAIR_TTL_MAX} seconds")
-    app = _app_config()
+    app = app or _app_config()
     url = public_url(args.url if args.url is not None else app.public_url)
 
     client = None if args.no_key else tailscale.from_env()
@@ -279,13 +283,18 @@ def _revoke(store: DeviceStore, device_id: str) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="kvali", description="Pair and manage App API devices (logseq-mcp)."
+        prog="kvali", description="Set up the server, pair and manage App API devices (logseq-mcp)."
     )
     parser.add_argument(
         "--state-dir",
         help="server state directory (default: LOGSEQ_MCP_STATE_DIR, else ~/.local/state/logseq-mcp)",
     )
+    parser.add_argument(
+        "--env-file",
+        help=f"env file to read first (default: {default_env_file()}, when it exists)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
+    wizard.add_parser(commands)
 
     pair = commands.add_parser("pair", help="print a one-time pairing link and QR for a phone")
     pair.add_argument("--name", required=True, help='the device name, e.g. "iPhone"')
@@ -319,9 +328,34 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def default_env_file() -> Path:
+    """Where `kvali init` writes the server's env file."""
+    return default_config_path().with_name("env")
+
+
+def _load_env_file(explicit: Optional[str]) -> Optional[str]:
+    """Read the env file into the environment, variables already set winning.
+    An explicit file must exist; the default one is read only when it does."""
+    path = Path(explicit).expanduser() if explicit else default_env_file()
+    if not path.is_file():
+        return f"no env file {path}" if explicit else None
+    dotenv.load_dotenv(path, override=False)
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    load_dotenv()
     args = _parser().parse_args(argv)
+    if args.command == "init":  # its own sources only: flags, the environment, the env file
+        if args.env_file:       # next to its config
+            print("kvali: init reads and writes the env file next to its config (--config)",
+                  file=sys.stderr)
+            return 1
+        return wizard.run_init(args)
+    problem = _load_env_file(args.env_file)
+    if problem:
+        print(f"kvali: {problem}", file=sys.stderr)
+        return 1
+    load_dotenv()
     try:
         store = DeviceStore(args.state_dir or default_state_dir(), create=False)
     except StateError as exc:
