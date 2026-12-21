@@ -160,7 +160,10 @@ def main() -> None:
     parser.add_argument(
         "--app-host",
         default=os.getenv("LOGSEQ_MCP_APP_HOST", "127.0.0.1"),
-        help="Host for the App API (default 127.0.0.1: reach it via `tailscale serve`)",
+        help=(
+            "Host for the App API (default 127.0.0.1: put an HTTPS front before it — "
+            "`tailscale serve`, or a reverse proxy or tunnel)"
+        ),
     )
     parser.add_argument(
         "--state-dir",

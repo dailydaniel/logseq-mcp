@@ -17,14 +17,20 @@ Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
   - **REST** (`/app/v1`) on a separate port, per-device tokens.
 - Both share the same rules: blacklist, write lock, read-back after writes.
 - REST binds to `127.0.0.1` only (`--app-host`; in Docker it listens on
-  `0.0.0.0` inside the container and is published on the host's `127.0.0.1`). Clients reach it through
-  `tailscale serve` (`https://<host>.<tailnet>.ts.net` on port 443 →
-  `http://127.0.0.1:<rest-port>`), so the app needs no ATS exception and the
-  port is never exposed directly. The tailnet ACL lets the app's tag reach only
-  port 443 on the server, so a phone cannot talk to `/mcp`, and an agent token
-  is not valid on REST. Fallback if `serve` is unavailable: plain `http://` by
-  MagicDNS name inside the tailnet (WireGuard already encrypts it) with an ATS
-  exception for that domain only.
+  `0.0.0.0` inside the container and is published on the host's `127.0.0.1`).
+  Clients reach it through an HTTPS front with a publicly trusted certificate,
+  so the app needs no ATS exception and the port is never exposed directly.
+  Either:
+  - **Tailscale:** `tailscale serve` (`https://<host>.<tailnet>.ts.net` on
+    port 443 → `http://127.0.0.1:<rest-port>`). The tailnet ACL lets the app's
+    tag reach only port 443 on the server, so a phone cannot talk to `/mcp`.
+  - **The owner's own address:** a reverse proxy or tunnel
+    (`https://kvali.example.com` → `http://127.0.0.1:<rest-port>`). Only the
+    REST port goes through it, never `/mcp` or Logseq's API. REST is then on the
+    internet, guarded by its tokens: every call except `POST /app/v1/pair`
+    needs a device token (§2).
+
+  An agent token is not valid on REST either way.
 - Backend: any Logseq HTTP API (Logseq desktop today, a headless Logseq later).
   The app never talks to Logseq directly.
 - Logseq reports many errors as HTTP 200 with `{"error": "..."}`. REST checks
@@ -32,7 +38,9 @@ Nothing here changes the MCP tools. Agents keep using `/mcp` exactly as today.
 
 ## 2. Pairing and devices
 
-The app is its own tailnet node (TailscaleKit inside the app, no system VPN).
+With a Tailscale key in the link the app is its own tailnet node (TailscaleKit
+inside the app, no system VPN); without one it reaches `url` by itself (the
+owner's own HTTPS address, or the Tailscale app on the phone).
 
 `kvali pair --name NAME [--platform ios] [--ttl 600] [--url URL] [--no-key]`
 (the `kvali` command ships with this package; run it where the server runs):
@@ -41,21 +49,25 @@ The app is its own tailnet node (TailscaleKit inside the app, no system VPN).
    (60–3600, default 600), through a Tailscale OAuth client. The client has
    only the scopes it needs (`auth_keys`, `devices:core`) and may use that tag;
    its id and secret come from the environment (`KVALI_TS_CLIENT_ID`,
-   `KVALI_TS_CLIENT_SECRET`), never from the repo or config. `--no-key` skips
-   this step, for a phone already in the tailnet through the Tailscale app.
+   `KVALI_TS_CLIENT_SECRET`), never from the repo or config. Without the client
+   (neither variable set) there is no key and the command says so on stderr;
+   `--no-key` skips the key even with the client set. Only one of the two
+   variables set is an error (exit 1, nothing stored).
 2. Creates a one-time pairing code: 128 random bits, valid as long as the key.
    The server stores only its SHA-256, with the device name, platform, expiry
    and, once used, the device it made.
 3. Prints on stdout the link and a QR of it:
    `kvali://pair?v=1&url=<server-url>&code=<code>&key=<auth-key>`. Values are
-   URL-encoded; `key` is absent with `--no-key`. `url` is the server's address
-   alone (`https://<host>.<tailnet>.ts.net`, from `--url` or
-   `[app] public_url`); the app adds `/app/v1`. `v` is the link format's
+   URL-encoded; `key` is absent when there is none (step 1). `url` is the
+   server's HTTPS address alone (`https://<host>.<tailnet>.ts.net` or
+   `https://kvali.example.com`, from `--url` or `[app] public_url`); the app
+   adds `/app/v1`. `v` is the link format's
    version. The device name and the expiry (local time) go to stderr.
-4. The app shows a confirmation screen (server URL, tailnet name, "Connect").
+4. The app shows a confirmation screen (the server's host, "Connect").
    Without it, a foreign QR could silently bind the phone to someone else's
    server.
-5. The app brings up its node with the key and calls `POST /app/v1/pair`, gets
+5. The app brings up its node with the key, if there is one, and calls
+   `POST /app/v1/pair`, gets
    a device token and stores it in the Keychain (this device only, available
    after first unlock — background Siri intents need it).
 6. A paired app refuses a new QR until the user disconnects it in settings.
@@ -83,9 +95,10 @@ flood cannot lock the owner out. The count lives in the server process's
 memory; a restart clears it.
 
 Revocation is server-side only: `kvali devices` lists devices,
-`kvali devices revoke <id>` kills the token at once, then removes the phone's
-node from the tailnet when it can: the OAuth client is set and the phone sent
-its `tailnet_ip`. It removes only the node that has that address **and** the
+`kvali devices revoke <id>` kills the token at once. For a phone that joined
+the tailnet with a key it then removes the phone's node when it can: the OAuth
+client is set and the phone sent its `tailnet_ip` (a device paired without a
+key, or added by hand, has no node, and the command says nothing more). It removes only the node that has that address **and** the
 app's tag, and nothing if several match. It leaves the node alone if another
 active device was paired from the same address (the phone was re-paired), so
 revoking an old device never cuts off the new one. Otherwise, or when
