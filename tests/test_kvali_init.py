@@ -1,0 +1,509 @@
+"""`kvali init`: the setup wizard, with Logseq, the commands and the clock faked."""
+
+from __future__ import annotations
+
+import json
+import plistlib
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+from dotenv import dotenv_values
+
+from mcp_server_logseq.config import load_config
+from mcp_server_logseq.rest import tailscale, wizard
+from mcp_server_logseq.rest.cli import main
+
+TOKEN = "logseq-secret-token"
+TS = "/usr/local/bin/tailscale"
+HOST = "mac.example-tailnet.ts.net"
+ENV_NAMES = (
+    "LOGSEQ_API_URL", "LOGSEQ_API_TOKEN", "LOGSEQ_MCP_HTTP_TOKEN", "LOGSEQ_MCP_TRANSPORT",
+    "LOGSEQ_MCP_HOST", "LOGSEQ_MCP_PORT", "LOGSEQ_MCP_APP_HOST", "LOGSEQ_MCP_APP_PORT",
+    "LOGSEQ_MCP_CONFIG", "LOGSEQ_MCP_STATE_DIR", "XDG_CONFIG_HOME",
+    tailscale.ENV_CLIENT_ID, tailscale.ENV_CLIENT_SECRET,
+)
+
+
+class World:
+    """Logseq, the App API and the system's commands, as the wizard sees them."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.graph_dir = tmp_path / "graph"
+        self.graph_dir.mkdir()
+        self.graph: object = {
+            "url": f"logseq_local_{self.graph_dir}", "name": "graph", "path": str(self.graph_dir),
+        }
+        self.tokens = {TOKEN}
+        self.logseq_down = False
+        self.app_api_up = True
+        self.commands: list[list[str]] = []
+        # argv prefix → [(returncode, stdout), ...]; the last answer repeats
+        self.answers: dict[tuple[str, ...], list[tuple[int, str]]] = {
+            ("launchctl", "print"): [(113, "")],
+        }
+        self.programs = {"rg": "/opt/homebrew/bin/rg"}
+        self.config = tmp_path / "cfg" / "config.toml"
+        self.env = tmp_path / "cfg" / "env"
+        self.state = tmp_path / "state"
+        self.home = tmp_path / "home"
+        self.program = tmp_path / "tools" / "logseq-mcp" / "bin" / "mcp-server-logseq"
+
+    def http(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api":
+            if self.logseq_down:
+                raise httpx.ConnectError("refused", request=request)
+            auth = request.headers.get("authorization", "")
+            if auth.removeprefix("Bearer ") not in self.tokens:
+                return httpx.Response(401, text="Unauthorized")
+            assert json.loads(request.content)["method"] == "logseq.App.getCurrentGraph"
+            return httpx.Response(200, json=self.graph)
+        if request.url.path == "/app/v1/meta":
+            if not self.app_api_up:
+                raise httpx.ConnectError("refused", request=request)
+            return httpx.Response(401, json={"error": "unauthorized"})
+        raise AssertionError(f"unexpected request {request.url}")
+
+    def run(self, argv, **kwargs) -> subprocess.CompletedProcess:
+        self.commands.append(list(argv))
+        for prefix, answers in self.answers.items():
+            if tuple(argv[: len(prefix)]) == prefix:
+                code, out = answers.pop(0) if len(answers) > 1 else answers[0]
+                return subprocess.CompletedProcess(argv, code, out, "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def ran(self, *prefix: str) -> list[list[str]]:
+        return [c for c in self.commands if tuple(c[: len(prefix)]) == prefix]
+
+    def tailscale(self, serve: dict, running: bool = True) -> None:
+        self.programs["tailscale"] = TS
+        status = {"BackendState": "Running" if running else "Stopped", "Self": {"DNSName": HOST + "."}}
+        self.answers[(TS, "status", "--json")] = [(0, json.dumps(status))]
+        self.answers[(TS, "serve", "status", "--json")] = [(0, json.dumps(serve))]
+
+
+def _no_network(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+    raise AssertionError(f"unexpected request {request.url}")
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch) -> World:
+    w = World(tmp_path)
+    monkeypatch.setattr(wizard, "TRANSPORT", httpx.MockTransport(w.http))
+    monkeypatch.setattr(wizard, "RUN", w.run)
+    monkeypatch.setattr(wizard, "WHICH", lambda name: w.programs.get(name))
+    monkeypatch.setattr(wizard, "SLEEP", lambda seconds: None)
+    monkeypatch.setattr(wizard, "PLATFORM", "darwin")
+    monkeypatch.setattr(wizard, "HOME", lambda: w.home)
+    monkeypatch.setattr(wizard, "port_busy", lambda port: False)
+    monkeypatch.setattr(wizard, "server_program", lambda: w.program)
+    monkeypatch.setattr(wizard, "INPUT", lambda q: pytest.fail(f"asked {q!r}"))
+    monkeypatch.setattr(wizard, "SECRET", lambda q: pytest.fail(f"asked {q!r}"))
+    monkeypatch.setattr(tailscale, "TRANSPORT", httpx.MockTransport(_no_network))
+    monkeypatch.setattr("mcp_server_logseq.rest.cli.load_dotenv", lambda: None)
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOGSEQ_API_TOKEN", TOKEN)
+    return w
+
+
+class TTY:
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def terminal(monkeypatch, world):
+    """Answers typed at the prompts, in order."""
+    monkeypatch.setattr(sys, "stdin", TTY())
+    typed: list[str] = []
+    secrets: list[str] = []
+
+    def answer(question: str) -> str:
+        assert typed, f"unexpected question {question!r}"
+        return typed.pop(0)
+
+    def secret(question: str) -> str:
+        assert secrets, f"unexpected secret question {question!r}"
+        return secrets.pop(0)
+
+    monkeypatch.setattr(wizard, "INPUT", answer)
+    monkeypatch.setattr(wizard, "SECRET", secret)
+    return typed, secrets
+
+
+def init(capsys, w: World, *extra: str) -> tuple[int, str, str]:
+    code = main(["--state-dir", str(w.state), "init", "--config", str(w.config), *extra])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+QUIET = ("--yes", "--no-service", "--no-pair")
+
+
+# -- files ---------------------------------------------------------------------
+
+
+def test_the_config_loads_with_worklog_memory_and_the_phones_address(capsys, world) -> None:
+    code, out, err = init(capsys, world, *QUIET, "--public-url", "kvali.example.com")
+    assert code == 0, err
+    cfg = load_config(world.config)
+    assert cfg.worklog is not None and cfg.worklog.enabled
+    assert (cfg.worklog.namespace, cfg.worklog.agent_namespace) == ("_work", "_agents")
+    assert cfg.worklog.exclude == ["archive"] and cfg.worklog.archive == ["archive"]
+    assert (cfg.memory.max_pins, cfg.memory.context_chars) == (10, 6000)
+    assert cfg.memory.shared_page == "byAgent/shared"
+    assert cfg.audit_log is not None and cfg.audit_log.enabled
+    assert cfg.write.agent_write_prefix == "byAgent" and not cfg.write.allow_agents_write_any
+    assert not cfg.tasks.allow_status_change and cfg.tasks.journal_tags == []
+    assert cfg.app.public_url == "https://kvali.example.com"
+    assert cfg.search.files_path == str(world.graph_dir)
+    assert cfg.queries == {}  # no week plan: the app shows the default plan
+    assert "graph 'graph'" in out
+
+
+def test_without_ripgrep_file_search_stays_a_comment(capsys, world) -> None:
+    del world.programs["rg"]
+    assert init(capsys, world, *QUIET)[0] == 0
+    assert load_config(world.config).search.files_path == ""
+    assert f'# files_path = "{world.graph_dir}"' in world.config.read_text()
+
+
+def test_odd_paths_and_values_survive_toml_and_the_env_file(capsys, world, tmp_path) -> None:
+    odd = tmp_path / 'my "graph" \\ ü'
+    odd.mkdir()
+    world.graph = {"url": f"logseq_local_{odd}", "name": "x", "path": str(odd)}
+    assert init(capsys, world, *QUIET)[0] == 0
+    assert load_config(world.config).search.files_path == str(odd)
+    for value in ("p@ss word $HOME", "it's", "plain-Token_1.2"):
+        assert dotenv_values(stream=__import__("io").StringIO(f"X={wizard.env_value('X', value)}"))["X"] == value
+    for bad in ("it's \"quoted\"", "a\nb", "it's $HOME"):
+        with pytest.raises(wizard.SetupError):
+            wizard.env_value("X", bad)
+
+
+def test_the_env_file_is_owner_only_and_holds_what_the_server_needs(capsys, world) -> None:
+    code, out, err = init(capsys, world, *QUIET)
+    assert code == 0
+    assert stat.S_IMODE(world.env.stat().st_mode) == 0o600
+    env = dotenv_values(world.env)
+    assert env["LOGSEQ_API_TOKEN"] == TOKEN
+    assert env["LOGSEQ_API_URL"] == "http://127.0.0.1:12315"
+    assert len(env["LOGSEQ_MCP_HTTP_TOKEN"]) >= 40
+    assert env["LOGSEQ_MCP_TRANSPORT"] == "streamable-http"
+    assert (env["LOGSEQ_MCP_HOST"], env["LOGSEQ_MCP_PORT"]) == ("127.0.0.1", "8000")
+    assert (env["LOGSEQ_MCP_APP_HOST"], env["LOGSEQ_MCP_APP_PORT"]) == ("127.0.0.1", "8001")
+    assert env["LOGSEQ_MCP_CONFIG"] == str(world.config)
+    assert env["LOGSEQ_MCP_STATE_DIR"] == str(world.state)
+    assert (world.state / "state.sqlite3").is_file()
+    for secret in (TOKEN, env["LOGSEQ_MCP_HTTP_TOKEN"]):
+        assert secret not in out and secret not in err
+
+
+def test_a_second_run_keeps_both_files(capsys, world) -> None:
+    assert init(capsys, world, *QUIET, "--public-url", "https://a.example.com")[0] == 0
+    config, env = world.config.read_text(), world.env.read_text()
+    code, out, _ = init(capsys, world, *QUIET, "--public-url", "https://b.example.com")
+    assert code == 0
+    assert world.config.read_text() == config and world.env.read_text() == env
+    assert "exists" in out and "https://a.example.com" in out
+
+
+def test_force_writes_new_files_and_keeps_the_old_ones(capsys, world) -> None:
+    assert init(capsys, world, *QUIET)[0] == 0
+    old = dotenv_values(world.env)["LOGSEQ_MCP_HTTP_TOKEN"]
+    assert init(capsys, world, *QUIET, "--force")[0] == 0
+    assert dotenv_values(world.env)["LOGSEQ_MCP_HTTP_TOKEN"] != old
+    backup = world.env.with_name("env.bak")
+    assert dotenv_values(backup)["LOGSEQ_MCP_HTTP_TOKEN"] == old
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert world.config.with_name("config.toml.bak").is_file()
+
+
+def test_a_refused_token_is_asked_again_and_updated_in_place(capsys, world, terminal, monkeypatch) -> None:
+    assert init(capsys, world, *QUIET)[0] == 0
+    before = dotenv_values(world.env)
+    world.tokens = {"new-token"}
+    monkeypatch.delenv("LOGSEQ_API_TOKEN")
+    typed, secrets = terminal
+    secrets.append("new-token")
+    code, out, _ = init(capsys, world, "--no-service", "--no-pair")
+    assert code == 0
+    assert "refused the token" in out
+    after = dotenv_values(world.env)
+    assert after["LOGSEQ_API_TOKEN"] == "new-token"
+    assert {k: v for k, v in after.items() if k != "LOGSEQ_API_TOKEN"} == {
+        k: v for k, v in before.items() if k != "LOGSEQ_API_TOKEN"
+    }
+    assert stat.S_IMODE(world.env.stat().st_mode) == 0o600
+    assert world.env.read_text().startswith("# logseq-mcp settings")  # comments kept
+
+
+# -- Logseq ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("setup", "says"),
+    [
+        (lambda w: setattr(w, "logseq_down", True), "does not answer"),
+        (lambda w: setattr(w, "tokens", set()), "refused the token"),
+        (lambda w: setattr(w, "graph", None), "no graph open"),
+        (lambda w: setattr(w, "graph", {"url": "logseq_db_notes", "name": "notes"}), "file-based"),
+        (lambda w: setattr(w, "graph", {"error": "MethodNotExist"}), "MethodNotExist"),
+    ],
+)
+def test_logseq_problems_say_what_to_do_and_write_nothing(capsys, world, setup, says) -> None:
+    setup(world)
+    code, out, err = init(capsys, world, *QUIET)
+    assert code == 1
+    assert says in out and "Logseq is not ready" in err
+    assert not world.config.exists() and not world.env.exists()
+
+
+def test_no_token_with_yes_says_where_to_put_it(capsys, world, monkeypatch) -> None:
+    monkeypatch.delenv("LOGSEQ_API_TOKEN")
+    code, _, err = init(capsys, world, *QUIET)
+    assert code == 1 and "LOGSEQ_API_TOKEN" in err
+
+
+def test_without_a_terminal_it_needs_yes(capsys, world) -> None:
+    code, _, err = init(capsys, world, "--no-service")
+    assert code == 1 and "--yes" in err
+    assert not world.config.exists()
+
+
+def test_typed_answers_are_used(capsys, world, terminal, monkeypatch) -> None:
+    monkeypatch.delenv("LOGSEQ_API_TOKEN")
+    typed, secrets = terminal
+    typed += ["http://127.0.0.1:12316", "https://kvali.example.com"]
+    secrets.append(TOKEN)
+    code, out, err = init(capsys, world, "--no-service", "--no-pair")
+    assert code == 0, err
+    assert dotenv_values(world.env)["LOGSEQ_API_URL"] == "http://127.0.0.1:12316"
+    assert load_config(world.config).app.public_url == "https://kvali.example.com"
+
+
+# -- the phone's way in ---------------------------------------------------------------
+
+
+def test_tailscale_serve_gives_the_app_api_its_address(capsys, world) -> None:
+    world.tailscale(serve={})
+    code, out, _ = init(capsys, world, "--yes", "--no-service", "--no-pair")
+    assert code == 0
+    assert world.ran(TS, "serve", "--bg") == [
+        [TS, "serve", "--bg", "--https=443", "http://127.0.0.1:8001"]
+    ]
+    assert load_config(world.config).app.public_url == f"https://{HOST}"
+
+
+def test_an_existing_serve_of_the_app_api_is_reused(capsys, world) -> None:
+    world.tailscale(serve={
+        "TCP": {"443": {"HTTPS": True}},
+        "Web": {f"{HOST}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8001"}}}},
+    })
+    assert init(capsys, world, *QUIET)[0] == 0
+    assert world.ran(TS, "serve", "--bg") == []
+    assert load_config(world.config).app.public_url == f"https://{HOST}"
+
+
+def test_a_port_serving_something_else_is_left_alone(capsys, world) -> None:
+    world.tailscale(serve={
+        "TCP": {"443": {"HTTPS": True}},
+        "Web": {f"{HOST}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}},
+    })
+    assert init(capsys, world, *QUIET)[0] == 0
+    assert world.ran(TS, "serve", "--bg") == [
+        [TS, "serve", "--bg", "--https=8443", "http://127.0.0.1:8001"]
+    ]
+    assert load_config(world.config).app.public_url == f"https://{HOST}:8443"
+
+
+def test_a_failed_serve_leaves_the_address_for_later_and_says_how(capsys, world) -> None:
+    world.tailscale(serve={})
+    world.answers[(TS, "serve", "--bg")] = [(1, "")]
+    code, out, _ = init(capsys, world, *QUIET)
+    assert code == 0
+    assert "tailscale serve --bg --https=443 http://127.0.0.1:8001" in out
+    assert load_config(world.config).app.public_url == ""
+
+
+def test_without_tailscale_it_asks_for_your_own_address(capsys, world, terminal) -> None:
+    world.tailscale(serve={}, running=False)
+    typed, _ = terminal
+    typed += ["", "http://plain.example.com", "kvali.example.com"]
+    code, out, _ = init(capsys, world, "--no-service", "--no-pair")
+    assert code == 0
+    assert "must be https://" in out
+    assert load_config(world.config).app.public_url == "https://kvali.example.com"
+    assert world.ran(TS, "serve", "--bg") == []
+
+
+# -- the service ----------------------------------------------------------------------
+
+
+def test_launchd_runs_the_server_with_the_env_file(capsys, world) -> None:
+    code, out, err = init(capsys, world, "--yes", "--no-pair", "--public-url", "https://kvali.example.com")
+    assert code == 0, err
+    plist = world.home / "Library" / "LaunchAgents" / "dev.kvali.logseq-mcp.plist"
+    job = plistlib.loads(plist.read_bytes())
+    assert job["Label"] == "dev.kvali.logseq-mcp"
+    assert job["ProgramArguments"] == [str(world.program), "--env-file", str(world.env)]
+    assert job["RunAtLoad"] and job["KeepAlive"]
+    assert "/opt/homebrew/bin" in job["EnvironmentVariables"]["PATH"]
+    assert job["StandardErrorPath"].endswith("Library/Logs/logseq-mcp.log")
+    assert not any("TOKEN" in k for k in job.get("EnvironmentVariables", {}))
+    bootstrap = world.ran("launchctl", "bootstrap")
+    assert len(bootstrap) == 1 and bootstrap[0][3] == str(plist)
+    assert world.ran("launchctl", "bootout") == []
+    assert "the server runs" in out and "kickstart -k" in out
+
+
+def test_a_loaded_agent_is_reloaded(capsys, world) -> None:
+    world.answers[("launchctl", "print")] = [(0, ""), (0, ""), (113, "")]
+    assert init(capsys, world, "--yes", "--no-pair")[0] == 0
+    names = [c[1] for c in world.commands if c[0] == "launchctl"]
+    assert names.index("bootout") < names.index("bootstrap")
+
+
+def test_a_server_that_does_not_answer_points_at_its_log(capsys, world) -> None:
+    world.app_api_up = False
+    log = world.home / "Library" / "Logs" / "logseq-mcp.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("Error: something broke\n")
+    code, out, _ = init(capsys, world, "--yes", "--public-url", "https://kvali.example.com")
+    assert code == 0
+    assert "did not answer" in out and "something broke" in out
+    assert "Pair once the server runs" in out
+
+
+def test_uvx_is_not_a_place_to_run_a_service_from(capsys, world, monkeypatch) -> None:
+    cached = Path("/Users/x/.cache/uv/archive-v0/abc123/bin/mcp-server-logseq")
+    monkeypatch.setattr(wizard, "server_program", lambda: cached)
+    code, _, err = init(capsys, world, "--yes", "--no-pair")
+    assert code == 1 and "uv tool install" in err
+    assert world.ran("launchctl", "bootstrap") == []
+
+
+def test_busy_ports_stop_before_any_service_change(capsys, world, monkeypatch) -> None:
+    monkeypatch.setattr(wizard, "port_busy", lambda port: port == 8001)
+    code, _, err = init(capsys, world, "--yes", "--no-pair")
+    assert code == 1 and "8001" in err and "--app-port" in err
+    assert world.ran("launchctl", "bootstrap") == []
+
+
+def test_no_service_says_how_to_start_it(capsys, world) -> None:
+    code, out, _ = init(capsys, world, *QUIET)
+    assert code == 0
+    assert f"mcp-server-logseq --env-file {world.env}" in out
+    assert world.ran("launchctl") == []
+
+
+def test_systemd_user_unit_on_linux(capsys, world, monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(wizard, "PLATFORM", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    world.programs["systemctl"] = "/usr/bin/systemctl"
+    world.answers[("systemctl", "--user", "is-active")] = [(3, "")]
+    assert init(capsys, world, "--yes", "--no-pair")[0] == 0
+    unit = (tmp_path / "xdg" / "systemd" / "user" / "logseq-mcp.service").read_text()
+    assert f'ExecStart="{world.program}" --env-file "{world.env}"' in unit
+    assert "WantedBy=default.target" in unit
+    assert [c[2:] for c in world.ran("systemctl", "--user") if c[2] != "is-active"] == [
+        ["daemon-reload"], ["enable", "logseq-mcp.service"], ["restart", "logseq-mcp.service"],
+    ]
+
+
+# -- pairing --------------------------------------------------------------------------
+
+
+def _link(out: str) -> dict[str, str]:
+    line = next(x for x in out.splitlines() if x.startswith("kvali://pair?"))
+    return {k: v[0] for k, v in parse_qs(urlsplit(line).query).items()}
+
+
+def test_it_ends_with_a_pairing_qr(capsys, world) -> None:
+    code, out, err = init(capsys, world, "--yes", "--public-url", "https://kvali.example.com")
+    assert code == 0, err
+    link = _link(out)
+    assert link["url"] == "https://kvali.example.com" and "key" not in link
+    assert "owner token" in err
+    rows = world.state / "state.sqlite3"
+    import sqlite3
+
+    with sqlite3.connect(rows) as db:
+        assert db.execute("select name from pairings").fetchall() == [("iPhone",)]
+
+
+def test_a_tailnet_address_pairs_without_a_key_and_says_the_phone_needs_tailscale(capsys, world) -> None:
+    world.tailscale(serve={})
+    code, out, err = init(capsys, world, "--yes")
+    assert code == 0, err
+    assert _link(out)["url"] == f"https://{HOST}" and "key" not in _link(out)
+    assert "needs the Tailscale app" in out
+
+
+def test_without_an_address_pairing_waits(capsys, world) -> None:
+    code, out, _ = init(capsys, world, "--yes")
+    assert code == 0
+    assert "kvali://" not in out and "public_url" in out
+
+
+# -- the env file elsewhere -------------------------------------------------------------
+
+
+def test_kvali_reads_the_env_file_and_set_variables_win(capsys, tmp_path, monkeypatch) -> None:
+    from mcp_server_logseq.rest import DeviceStore
+
+    monkeypatch.setattr("mcp_server_logseq.rest.cli.load_dotenv", lambda: None)
+    monkeypatch.delenv("LOGSEQ_MCP_STATE_DIR", raising=False)
+    DeviceStore(tmp_path / "from-file")
+    DeviceStore(tmp_path / "from-env")
+    env = tmp_path / "no-kvali-env"  # the conftest's default env file
+    env.write_text(f"LOGSEQ_MCP_STATE_DIR={tmp_path / 'from-file'}\n")
+    assert main(["devices"]) == 0
+    assert f"state: {tmp_path / 'from-file' / 'state.sqlite3'}" in capsys.readouterr().err
+    monkeypatch.setenv("LOGSEQ_MCP_STATE_DIR", str(tmp_path / "from-env"))
+    assert main(["devices"]) == 0
+    assert "from-env" in capsys.readouterr().err
+    assert main(["--env-file", str(tmp_path / "missing"), "devices"]) == 1
+    assert "no env file" in capsys.readouterr().err
+
+
+def test_the_server_reads_its_env_file_and_set_variables_win(tmp_path, monkeypatch) -> None:
+    import mcp_server_logseq as pkg
+    from mcp_server_logseq import server
+
+    env = tmp_path / "env"
+    env.write_text(
+        "LOGSEQ_API_TOKEN=from-file\nLOGSEQ_MCP_TRANSPORT=streamable-http\n"
+        "LOGSEQ_MCP_PORT=8123\nLOGSEQ_MCP_APP_PORT=8124\nLOGSEQ_MCP_HTTP_TOKEN=mcp-secret\n"
+        f"LOGSEQ_MCP_STATE_DIR={tmp_path / 'state'}\nLOGSEQ_MCP_CONFIG={tmp_path / 'none.toml'}\n"
+    )
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOGSEQ_MCP_PORT", "8200")
+    import dotenv
+
+    # only the explicit file: a developer's own .env stays out of the test
+    monkeypatch.setattr(
+        pkg, "load_dotenv", lambda path=None, **kw: dotenv.load_dotenv(path, **kw) if path else None
+    )
+    monkeypatch.setattr(server, "app_config", server.app_config)
+    monkeypatch.setattr(server, "register_dynamic_tools", lambda: None)
+    monkeypatch.setattr(server, "apply_instructions", lambda: None)
+    monkeypatch.setitem(pkg.config, "token", pkg.config.get("token"))
+    monkeypatch.setitem(pkg.config, "url", pkg.config.get("url"))
+    seen = {}
+    monkeypatch.setattr(pkg, "_run_streamable_http", lambda *a: seen.update(args=a))
+    monkeypatch.setattr(sys, "argv", ["mcp-server-logseq", "--env-file", str(env)])
+    pkg.main()
+    host, port, http_token, rest = seen["args"]
+    assert (port, http_token) == (8200, "mcp-secret")  # the set variable won
+    assert rest[1] == 8124 and rest[2] == tmp_path / "state"
+    assert pkg.config["token"] == "from-file"
+    monkeypatch.setattr(sys, "argv", ["mcp-server-logseq", "--env-file", str(tmp_path / "missing")])
+    with pytest.raises(SystemExit, match="no file"):
+        pkg.main()
