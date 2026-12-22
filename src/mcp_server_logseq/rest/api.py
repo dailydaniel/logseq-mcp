@@ -673,6 +673,11 @@ async def cards_due(request: Request) -> JSONResponse:
     return JSONResponse(await _cards(request).due(p.get("deck"), p.get("limit")))
 
 
+async def cards_all(request: Request) -> JSONResponse:
+    p = request.query_params
+    return JSONResponse(await _cards(request).browse(p.get("deck"), p.get("limit"), p.get("offset")))
+
+
 def _instant(value, field: str) -> datetime.datetime:
     """An ISO-8601 time with an offset (`Z` or `+09:00`)."""
     if not isinstance(value, str) or len(value) > 64:
@@ -788,6 +793,7 @@ def build_app(
             Route(f"{PREFIX}/agents/{{runtime}}/{{name}}", agent, methods=["GET"]),
             Route(f"{PREFIX}/cards/decks", card_decks, methods=["GET"]),
             Route(f"{PREFIX}/cards/due", cards_due, methods=["GET"]),
+            Route(f"{PREFIX}/cards/all", cards_all, methods=["GET"]),
             Route(f"{PREFIX}/cards/{{uuid}}/review", review_card, methods=["POST"]),
         ],
         exception_handlers={

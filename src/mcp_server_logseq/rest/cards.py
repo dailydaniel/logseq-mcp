@@ -26,6 +26,8 @@ from .writes import Conflict, Unprocessable, Writer
 
 DUE_LIMIT = 20
 DUE_LIMIT_MAX = 100
+ALL_LIMIT = 200
+ALL_LIMIT_MAX = 500
 # A review may come from a phone whose clock runs a little ahead; more than
 # this in the future is a bad clock or a bad body.
 FUTURE_SLACK = datetime.timedelta(minutes=5)
@@ -52,15 +54,27 @@ def _in_deck(page: str, deck: Optional[str]) -> bool:
     return name == deck or name.startswith(deck + "/")
 
 
-def _due_limit(value: Optional[str]) -> int:
+def _limit(value: Optional[str], default: int = DUE_LIMIT, maximum: int = DUE_LIMIT_MAX) -> int:
     if value in (None, ""):
-        return DUE_LIMIT
+        return default
     try:
         n = int(value)
     except ValueError:
         raise BadRequest("limit must be a number") from None
-    if not 1 <= n <= DUE_LIMIT_MAX:
-        raise BadRequest(f"limit must be 1–{DUE_LIMIT_MAX}")
+    if not 1 <= n <= maximum:
+        raise BadRequest(f"limit must be 1–{maximum}")
+    return n
+
+
+def _offset(value: Optional[str]) -> int:
+    if value in (None, ""):
+        return 0
+    try:
+        n = int(value)
+    except ValueError:
+        raise BadRequest("offset must be a number") from None
+    if n < 0:
+        raise BadRequest("offset must be 0 or more")
     return n
 
 
@@ -111,7 +125,7 @@ class Cards:
     # -- GET /cards/due -------------------------------------------------------
 
     async def due(self, deck: Optional[str], limit: Optional[str]) -> dict:
-        n = _due_limit(limit)
+        n = _limit(limit)
         wanted = canon_page_name(deck or "") or None
         reader = self._reader()
         now = self._now()
@@ -143,19 +157,58 @@ class Cards:
             return hit[0] if hit else len(found)
 
         found.sort(key=lambda c: (*c[:3], position(c)))
+        cards = await self._cards(reader, [(page, norm) for _, _, page, norm in found[:n]], trees)
+        return {"cards": cards, "resolved": await reader.resolved([c["block"] for c in cards])}
+
+    async def _cards(self, reader: Reader, chosen: list, trees: dict) -> list[dict]:
+        """`Card`s of `(page, norm)` pairs, each read from its page's tree (with its
+        answer) behind the blacklist; a card moved or deleted since the query is left out."""
         bl = await reader.blacklist()
         cards = []
-        for _, _, page, norm in found[:n]:
+        for page, norm in chosen:
             hit = trees.get(page, {}).get(str(norm.get("uuid") or "").lower())
             if hit is None:
-                continue  # moved or deleted since the query: not in this session
+                continue  # moved or deleted since the query: not in this list
             tree_norm = normalize_block(hit[1])
             if reader._hidden(bl, tree_norm, norm["page"]):
                 continue
             if bl.active:
                 tree_norm = bl.filter_blocks([tree_norm])[0]
             cards.append(_card(to_block(tree_norm), norm["page"]))
-        return {"cards": cards, "resolved": await reader.resolved([c["block"] for c in cards])}
+        return cards
+
+    # -- GET /cards/all (0.31) ------------------------------------------------
+
+    async def browse(self, deck: Optional[str], limit: Optional[str], offset: Optional[str]) -> dict:
+        """Every visible card of `deck` (the page, or its namespace like /cards/due),
+        whatever its schedule, in page then outline order: to look through, not to
+        study. `limit` per call (default 200, at most 500) from `offset`; `total`
+        is the deck's count."""
+        wanted = canon_page_name(deck or "")
+        if not wanted:
+            raise BadRequest("deck is required")
+        n = _limit(limit, ALL_LIMIT, ALL_LIMIT_MAX)
+        start = _offset(offset)
+        reader = self._reader()
+        found = [norm for norm in await reader.visible_cards() if _in_deck(norm["page"], wanted)]
+        trees: dict[str, dict[str, tuple[int, dict]]] = {}
+        for norm in found:
+            page = canon_page_name(norm["page"])
+            if page not in trees:
+                tree = await self.backend.call("logseq.Editor.getPageBlocksTree", [norm["page"]])
+                trees[page] = {}
+                _outline(tree if isinstance(tree, list) else [], trees[page])
+
+        def place(norm) -> tuple:
+            page = canon_page_name(norm["page"])
+            hit = trees[page].get(str(norm.get("uuid") or "").lower())
+            return (page, hit[0] if hit else len(found))
+
+        found.sort(key=place)
+        chosen = [(canon_page_name(norm["page"]), norm) for norm in found[start:start + n]]
+        cards = await self._cards(reader, chosen, trees)
+        return {"cards": cards, "total": len(found),
+                "resolved": await reader.resolved([c["block"] for c in cards])}
 
     # -- POST /cards/{uuid}/review -------------------------------------------
 

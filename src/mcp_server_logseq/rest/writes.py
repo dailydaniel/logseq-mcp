@@ -6,7 +6,8 @@ Every write:
 2. checks the blacklist on everything it touches — the target block, its page
    and ancestors, the insertion point — and on the new text itself: a write
    that would reference a hidden page is refused (its block would vanish from
-   the app the moment it is written). Hidden things answer 404, as on reads;
+   the app the moment it is written) with 422 `hidden_ref` (0.31). Hidden things
+   it touches answer 404, as on reads;
 3. is idempotent: a new block's `client_id` is its uuid (written as `id::`),
    so a retried create finds the block and answers 200; an edit that is
    already in place answers 200 without writing. Retries are checked before
@@ -165,9 +166,12 @@ class Writer:
         return Reader(self.backend, self.config, now=self._now)
 
     async def _refuse_hidden_refs(self, reader: Reader, content: str) -> None:
+        """A text that links to a hidden page is not written: its block would vanish
+        from the app at once. 422 `hidden_ref` (0.31; was 404) — the owner's own
+        device learns only that something it typed is hidden, so the app can say why."""
         bl = await reader.blacklist()
         if any(bl.is_page_excluded(name) for name in referenced_pages(content)):
-            raise NotFound()
+            raise Unprocessable("hidden_ref", "the text links to a page hidden from the app; write it in Logseq")
 
     async def _persist_ref_ids(self, content: str, own: str) -> None:
         """`id::` for each block `content` references that the app may see and that
