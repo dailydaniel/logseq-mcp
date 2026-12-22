@@ -389,11 +389,18 @@ def test_all_cards_of_a_deck_whatever_their_schedule_in_page_and_outline_order(a
     assert set(body) == {"cards", "total", "resolved"}
 
 
-def test_all_cards_page_through_with_limit_and_offset(api):
+def test_all_cards_page_through_with_limit_and_offset(api, graph):
     body = all_cards(api, deck="Cards/Lang/", limit=3, offset=2)
     assert [c["block"]["uuid"] for c in body["cards"]] == [uid(n) for n in (101, 102, 103)]
     assert body["total"] == 7
     assert all_cards(api, deck="cards/lang", offset=7)["cards"] == []
+    # Only the pages a window overlaps are read.
+    graph.calls.clear()
+    assert [c["block"]["uuid"] for c in all_cards(api, deck="cards/lang", limit=1)["cards"]] == [uid(130)]
+    assert graph.calls.count("logseq.Editor.getPageBlocksTree") == 1
+    graph.calls.clear()
+    assert [c["block"]["uuid"] for c in all_cards(api, deck="cards/lang", offset=1, limit=2)["cards"]] == [uid(108), uid(101)]
+    assert graph.calls.count("logseq.Editor.getPageBlocksTree") == 1
 
 
 def test_all_cards_answers_go_behind_the_blacklist(api):

@@ -236,9 +236,12 @@ def test_journal_note_that_would_reference_a_hidden_page(api, graph):
     assert not graph.writes
 
 
-def test_a_hidden_target_is_still_404_before_the_text(api, graph):
+def test_a_new_blocks_text_is_checked_before_its_target(api, graph):
+    """A new block or note checks its text first: a hidden target and a hidden ref
+    answer 422 (an edit checks its block first: 404). Nothing is written either way."""
     r = api.post("/app/v1/blocks", json={"client_id": NEW, "content": "see [[secret]]", "parent": uid(30)})
-    assert r.status_code == 422  # the text is checked first; either way nothing is written
+    assert r.status_code == 422 and err(r) == "hidden_ref"
+    assert not graph.writes
     assert not graph.writes
 
 

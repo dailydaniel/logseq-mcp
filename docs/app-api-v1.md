@@ -339,7 +339,9 @@ would hide its own block from the app, so it is refused. The check counts
 generously (nested links, a tag without trailing punctuation, every
 comma-separated value) rather than miss a ref Logseq would make. A hidden target
 or insertion point answers 404; such a text answers 422 `hidden_ref` (0.31; a
-404 before), so the app can tell the owner why. Neither writes anything. If Logseq hides the block by the time it is read back (an edit
+404 before), so the app can tell the owner why. Neither writes anything. When
+both apply, a new block or note checks its text first (422), an edit its block
+first (404). If Logseq hides the block by the time it is read back (an edit
 on the desktop meanwhile), the block stays written and the answer is 404, as a
 read would be.
 

@@ -190,24 +190,28 @@ class Cards:
         n = _limit(limit, ALL_LIMIT, ALL_LIMIT_MAX)
         start = _offset(offset)
         reader = self._reader()
-        found = [norm for norm in await reader.visible_cards() if _in_deck(norm["page"], wanted)]
+        by_page: dict[str, list[dict]] = {}
+        for norm in await reader.visible_cards():
+            if _in_deck(norm["page"], wanted):
+                by_page.setdefault(canon_page_name(norm["page"]), []).append(norm)
+        # Pages in name order, cards in outline order: only the pages that overlap
+        # [start, start + n) are read (a namespace deck may span many pages).
         trees: dict[str, dict[str, tuple[int, dict]]] = {}
-        for norm in found:
-            page = canon_page_name(norm["page"])
-            if page not in trees:
-                tree = await self.backend.call("logseq.Editor.getPageBlocksTree", [norm["page"]])
-                trees[page] = {}
-                _outline(tree if isinstance(tree, list) else [], trees[page])
-
-        def place(norm) -> tuple:
-            page = canon_page_name(norm["page"])
-            hit = trees[page].get(str(norm.get("uuid") or "").lower())
-            return (page, hit[0] if hit else len(found))
-
-        found.sort(key=place)
-        chosen = [(canon_page_name(norm["page"]), norm) for norm in found[start:start + n]]
+        chosen: list[tuple[str, dict]] = []
+        end, seen = start + n, 0
+        for page in sorted(by_page):
+            items = by_page[page]
+            first, seen = seen, seen + len(items)
+            if seen <= start or first >= end:
+                continue
+            tree = await self.backend.call("logseq.Editor.getPageBlocksTree", [items[0]["page"]])
+            trees[page] = {}
+            _outline(tree if isinstance(tree, list) else [], trees[page])
+            outline = trees[page]
+            items.sort(key=lambda norm: outline.get(str(norm.get("uuid") or "").lower(), (len(outline),))[0])
+            chosen += [(page, norm) for i, norm in enumerate(items, first) if start <= i < end]
         cards = await self._cards(reader, chosen, trees)
-        return {"cards": cards, "total": len(found),
+        return {"cards": cards, "total": seen,
                 "resolved": await reader.resolved([c["block"] for c in cards])}
 
     # -- POST /cards/{uuid}/review -------------------------------------------
