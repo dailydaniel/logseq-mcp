@@ -254,7 +254,7 @@ def test_sections_are_checked_before_anything_is_written(api, graph, section, co
     ({"ref": uid(42)}, 400),                 # not a task
     ({"ref": uid(30)}, 404),                 # a task on a hidden page
     ({"ref": "bbbbbbbb-0000-4000-8000-000000000001"}, 404),  # missing
-    ({"text": "plan for [[secret]] things"}, 404),          # would hide its own block
+    ({"text": "plan for [[secret]] things"}, 422),          # would hide its own block: hidden_ref
 ])
 def test_items_are_checked_before_anything_is_written(api, graph, item, code) -> None:
     r = new_plan(api, groups=[{"section": "_study", "id": G1, "items": [{"id": I1, **item}]}])

@@ -223,8 +223,25 @@ HIDING_TEXTS = [
 
 @pytest.mark.parametrize("content", HIDING_TEXTS)
 def test_block_text_that_would_reference_a_hidden_page(api, graph, content):
+    """422 `hidden_ref` (0.31, was 404): the app can say why the owner's text was refused."""
     r = api.post("/app/v1/blocks", json={"client_id": NEW, "content": content, "page": "Projects"})
-    assert r.status_code == 404
+    assert r.status_code == 422 and err(r) == "hidden_ref"
+    assert not graph.writes
+
+
+def test_journal_note_that_would_reference_a_hidden_page(api, graph):
+    r = api.post("/app/v1/journal", json={"client_id": NEW, "date": "2026-01-02", "time": "10:00",
+                                          "text": "my [[secret]] key"})
+    assert r.status_code == 422 and err(r) == "hidden_ref"
+    assert not graph.writes
+
+
+def test_a_new_blocks_text_is_checked_before_its_target(api, graph):
+    """A new block or note checks its text first: a hidden target and a hidden ref
+    answer 422 (an edit checks its block first: 404). Nothing is written either way."""
+    r = api.post("/app/v1/blocks", json={"client_id": NEW, "content": "see [[secret]]", "parent": uid(30)})
+    assert r.status_code == 422 and err(r) == "hidden_ref"
+    assert not graph.writes
     assert not graph.writes
 
 
@@ -412,7 +429,7 @@ def test_edit_that_logseq_saves_with_other_text(api, graph):
 
 def test_edit_to_reference_a_hidden_page(api, graph):
     r = api.patch(f"/app/v1/blocks/{uid(2)}", json={"base": "DONE Old thing", "content": "see [[secret]]"})
-    assert r.status_code == 404
+    assert r.status_code == 422 and err(r) == "hidden_ref"
     assert not graph.writes
 
 

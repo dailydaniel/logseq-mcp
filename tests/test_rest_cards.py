@@ -367,6 +367,66 @@ def test_due_bad_limit(api, limit):
     assert r.status_code == 400 and err(r) == "bad_request"
 
 
+# -- GET /cards/all (0.31) --------------------------------------------------------------
+
+
+def all_cards(api, **params) -> dict:
+    r = api.get("/app/v1/cards/all", params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_all_cards_of_a_deck_whatever_their_schedule_in_page_and_outline_order(api):
+    body = all_cards(api, deck="cards/lang")
+    # hola (cards/lang), then cards/lang/words in the outline: cero (nested under
+    # Basics, first), uno, dos, tres, cuatro (not due till February), seis.
+    # siete links to a hidden page: not there, not counted.
+    assert [c["block"]["uuid"] for c in body["cards"]] == [uid(n) for n in (130, 108, 101, 102, 103, 104, 106)]
+    assert body["total"] == 7
+    uno = next(c for c in body["cards"] if c["block"]["uuid"] == uid(101))
+    assert set(uno) == CARD_KEYS and uno["page"] == "cards/lang/words"
+    assert [c["text"] for c in uno["block"]["children"]] == ["one"]
+    assert set(body) == {"cards", "total", "resolved"}
+
+
+def test_all_cards_page_through_with_limit_and_offset(api, graph):
+    body = all_cards(api, deck="Cards/Lang/", limit=3, offset=2)
+    assert [c["block"]["uuid"] for c in body["cards"]] == [uid(n) for n in (101, 102, 103)]
+    assert body["total"] == 7
+    assert all_cards(api, deck="cards/lang", offset=7)["cards"] == []
+    # Only the pages a window overlaps are read.
+    graph.calls.clear()
+    assert [c["block"]["uuid"] for c in all_cards(api, deck="cards/lang", limit=1)["cards"]] == [uid(130)]
+    assert graph.calls.count("logseq.Editor.getPageBlocksTree") == 1
+    graph.calls.clear()
+    assert [c["block"]["uuid"] for c in all_cards(api, deck="cards/lang", offset=1, limit=2)["cards"]] == [uid(108), uid(101)]
+    assert graph.calls.count("logseq.Editor.getPageBlocksTree") == 1
+
+
+def test_all_cards_answers_go_behind_the_blacklist(api):
+    cards = all_cards(api, deck="cards/math")["cards"]
+    assert [c["block"]["uuid"] for c in cards] == [uid(120), uid(123)]
+    assert [c["text"] for c in cards[0]["block"]["children"]] == ["5", "<excluded block>"]
+
+
+@pytest.mark.parametrize("params", [
+    {},                                   # a deck is required
+    {"deck": "  "},
+    {"deck": "cards/lang", "limit": "0"},
+    {"deck": "cards/lang", "limit": "501"},
+    {"deck": "cards/lang", "limit": "x"},
+    {"deck": "cards/lang", "offset": "-1"},
+    {"deck": "cards/lang", "offset": "x"},
+])
+def test_all_cards_bad_params(api, params):
+    r = api.get("/app/v1/cards/all", params=params)
+    assert r.status_code == 400 and err(r) == "bad_request"
+
+
+def test_all_cards_of_an_unknown_deck_is_empty(api):
+    assert all_cards(api, deck="nothing here") == {"cards": [], "total": 0, "resolved": {}}
+
+
 def test_review_with_state_out_of_range_is_422_not_500(api, graph):
     words = graph.page("cards/lang/words")
     graph.block(words, "ocho #card\ncard-last-interval:: 4000\ncard-repeats:: 30\ncard-ease-factor:: 2.6\n"

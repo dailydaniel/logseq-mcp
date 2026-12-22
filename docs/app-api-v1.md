@@ -199,6 +199,7 @@ setups. It prints the token once, alone on stdout.
 | 405 | `method_not_allowed` | known path, wrong method |
 | 410 | `pair_code_invalid` | pairing code unknown, expired or used (one answer for all three) |
 | 422 | `client_id_reused` | same `client_id`, different content |
+| 422 | `hidden_ref` | (0.31) the new text links to a page hidden from the app (a link, a tag, a property name or value): its block would vanish at once. Was a 404 before 0.31 |
 | 422 | `unsupported` | e.g. moving the date of a repeating task (`.+1w`), or a first review of a card whose first line is not text — not in v1 |
 | 429 | `rate_limited` | too many failed pairing attempts (§2) |
 | 500 | `internal_error` | a server bug; details only in the server log |
@@ -336,8 +337,11 @@ block and its target); and the new text itself — a text
 that would reference a hidden page (a link, a tag, a property name or value)
 would hide its own block from the app, so it is refused. The check counts
 generously (nested links, a tag without trailing punctuation, every
-comma-separated value) rather than miss a ref Logseq would make. All of these answer 404 and
-write nothing. If Logseq hides the block by the time it is read back (an edit
+comma-separated value) rather than miss a ref Logseq would make. A hidden target
+or insertion point answers 404; such a text answers 422 `hidden_ref` (0.31; a
+404 before), so the app can tell the owner why. Neither writes anything. When
+both apply, a new block or note checks its text first (422), an edit its block
+first (404). If Logseq hides the block by the time it is read back (an edit
 on the desktop meanwhile), the block stays written and the answer is 404, as a
 read would be.
 
@@ -399,7 +403,7 @@ Item  = { id: uuid, ref: uuid }                                   // a line `((r
   meta tag (400), and not hidden (404); a `ref` is a visible task — a block with
   a marker (missing or hidden: 404; not a task: 400); a `text` is one line
   without a marker of its own (the server writes `TODO`), and a text that would
-  reference a hidden page is a 404, as for other writes; a leading `[#A]` goes
+  reference a hidden page is a 422 `hidden_ref` (0.31; a 404 before), as for other writes; a leading `[#A]` goes
   in `priority` (400). Every new block needs its own id (400), and an id that
   another block already has is a 422 `client_id_reused` — all before the first
   write.
@@ -493,8 +497,8 @@ agent's `tags`, `status` and `sources` into the request.
   name, once each.
 - `status`: one word (letters, digits, `_`, `-`), at most 40 characters,
   default `active`. `sources`: one line, at most 500 characters, default empty;
-  a link to a hidden page in it is a 404, and so is text from a hidden block in
-  `sources` or `status` (checked before anything is written).
+  a link to a hidden page in it is a 422 `hidden_ref` (0.31; a 404 before); text from a hidden block in
+  `sources` or `status` is a 404 (all checked before anything is written).
 - A blacklisted page name is a 404.
 - **The page exists:** a registered agent with the same tags, status and
   sources → 200 `{agent}` (a resend). Another registered agent, or an agent
@@ -567,6 +571,7 @@ were checked against what Logseq wrote in a real graph:
 | --- | --- |
 | `GET /app/v1/cards/decks` | `{decks: [{name, total, due, new}]}` — one entry per page that has visible cards, sorted by name (case-insensitive). `due` = due now, new cards included; `new` = never reviewed |
 | `GET /app/v1/cards/due?deck=&limit=` | `{cards: [Card], resolved}` — the cards to study now. `deck` (optional) is a page name and also matches its namespace children (`deck=cards/lang` covers `cards/lang/words`, not `cards/language`; case and a trailing `/` do not matter). `limit` 1–100, default 20 |
+| `GET /app/v1/cards/all?deck=&limit=&offset=` | (0.31) `{cards: [Card], total, resolved}` — every visible card of `deck` whatever its schedule, to look through without studying: `deck` (required, 400 without) matches as in `cards/due`; ordered by page, then the page's outline. `limit` 1–500, default 200, from `offset` (default 0); `total` is the deck's count. Cards whose own text links to a hidden page are left out and not counted; hidden answers are redacted as everywhere |
 | `POST /app/v1/cards/{uuid}/review` | `{score: 1\|3\|5, reviewed_at, seen_last_reviewed}` → 200 `{card, resolved}`; 400, 404, 409, 422, 502 |
 
 **Due** is Logseq's rule (`query-scheduled`): never reviewed (`card-repeats`

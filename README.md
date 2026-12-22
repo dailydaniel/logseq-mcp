@@ -248,7 +248,7 @@ week plans (`plans/sections`, `POST plans`, `POST plans/{uuid}/groups`),
 the agents overview (`agents`, `agents/{runtime}/{name}`: each agent's last
 worklog line, rhythm and recent lines) and new agents (`POST agents`: the
 registry page, filled like the existing ones)
-and flashcards (`cards/decks`, `cards/due`, `POST cards/{uuid}/review`, scheduled
+and flashcards (`cards/decks`, `cards/due`, `cards/all`, `POST cards/{uuid}/review`, scheduled
 with Logseq's own SM-5), behind the same blacklist as the MCP tools. Writes from
 the app and from MCP tools share one lock (within this server process: agents on
 their own stdio process are outside it), are read back before the answer, and

@@ -400,8 +400,8 @@ def test_tags_must_be_existing_visible_pages(wapi, graph):
     assert r.status_code == 400 and r.json()["error"]["code"] == "unknown_page"
     assert client.post("/app/v1/agents", json={"runtime": "claude", "name": "ok",
                                                "tags": ["secret"]}).status_code == 404
-    assert client.post("/app/v1/agents", json={"runtime": "claude", "name": "ok",
-                                               "sources": "see [[secret]]"}).status_code == 404
+    r = client.post("/app/v1/agents", json={"runtime": "claude", "name": "ok", "sources": "see [[secret]]"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "hidden_ref"
     assert not [m for m, _ in graph.writes if m == "logseq.Editor.createPage"]
 
 
