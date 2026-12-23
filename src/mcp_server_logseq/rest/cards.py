@@ -177,16 +177,14 @@ class Cards:
             cards.append(_card(to_block(tree_norm), norm["page"]))
         return cards
 
-    # -- GET /cards/all (0.31) ------------------------------------------------
+    # -- GET /cards/all (0.31; every deck without `deck`: 0.32) ----------------
 
     async def browse(self, deck: Optional[str], limit: Optional[str], offset: Optional[str]) -> dict:
-        """Every visible card of `deck` (the page, or its namespace like /cards/due),
-        whatever its schedule, in page then outline order: to look through, not to
-        study. `limit` per call (default 200, at most 500) from `offset`; `total`
-        is the deck's count."""
-        wanted = canon_page_name(deck or "")
-        if not wanted:
-            raise BadRequest("deck is required")
+        """Every visible card of `deck` (the page, or its namespace like /cards/due;
+        no deck: of the whole graph), whatever its schedule, in page then outline
+        order: to look through or search, not to study. `limit` per call (default 200, at most 500) from `offset`; `total`
+        is the count of all of them."""
+        wanted = canon_page_name(deck or "") or None
         n = _limit(limit, ALL_LIMIT, ALL_LIMIT_MAX)
         start = _offset(offset)
         reader = self._reader()
