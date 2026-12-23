@@ -403,6 +403,20 @@ def test_all_cards_page_through_with_limit_and_offset(api, graph):
     assert graph.calls.count("logseq.Editor.getPageBlocksTree") == 1
 
 
+def test_all_cards_without_a_deck_are_every_decks_cards(api):
+    decks = api.get("/app/v1/cards/decks").json()["decks"]
+    body = all_cards(api)
+    assert body["total"] == sum(d["total"] for d in decks) == len(body["cards"])
+    assert {c["page"] for c in body["cards"]} == {d["name"] for d in decks}
+    assert all_cards(api, deck="  ")["cards"] == body["cards"]
+    # Page by page: the same cards in the same order.
+    paged = [c for i in range(0, body["total"], 3) for c in all_cards(api, limit=3, offset=i)["cards"]]
+    assert paged == body["cards"]
+    # A hidden answer stays hidden here too.
+    texts = [c["text"] for card in body["cards"] for c in card["block"]["children"]]
+    assert "<excluded block>" in texts
+
+
 def test_all_cards_answers_go_behind_the_blacklist(api):
     cards = all_cards(api, deck="cards/math")["cards"]
     assert [c["block"]["uuid"] for c in cards] == [uid(120), uid(123)]
@@ -410,8 +424,7 @@ def test_all_cards_answers_go_behind_the_blacklist(api):
 
 
 @pytest.mark.parametrize("params", [
-    {},                                   # a deck is required
-    {"deck": "  "},
+    {"limit": "0"},
     {"deck": "cards/lang", "limit": "0"},
     {"deck": "cards/lang", "limit": "501"},
     {"deck": "cards/lang", "limit": "x"},
